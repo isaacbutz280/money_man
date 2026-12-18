@@ -1,4 +1,3 @@
-use directories;
 use eframe::egui;
 use std::path;
 
@@ -6,26 +5,12 @@ use app;
 
 use super::{acc_mgmt, Content};
 
-/// This developer's live account file: the Linux OneDrive location the app
-/// historically read from via a hardcoded path inside `Account::open`.
-///
-/// The GUI keeps it as the default "Open" target so the existing account stays
-/// reachable. Phase 4 replaces this with a real "Open from..." file dialog and
-/// a remembered last-opened path.
-const LIVE_ACCOUNT_PATH: &str = "/home/butz/OneDrive/Documents/Finances/acc.json";
-
-/// Resolve the account file the GUI should open by default:
-/// 1. The live account file above, if it exists on this machine.
-/// 2. Otherwise the design-intended ProjectDirs location (`<data_dir>/acc.json`,
-///    e.g. %APPDATA%\ButzIndustries\MoneyMan\data on Windows).
+/// Resolve the account file the GUI should open by default: the design-
+/// intended ProjectDirs location (`<data_dir>/acc.json`, e.g.
+/// %APPDATA%\ButzIndustries\MoneyMan\data on Windows). Phase 4 replaces this
+/// with a real "Open from..." file dialog and a remembered last-opened path.
 fn default_account_path() -> Option<path::PathBuf> {
-    let live = path::Path::new(LIVE_ACCOUNT_PATH);
-    if live.exists() {
-        return Some(live.to_path_buf());
-    }
-
-    directories::ProjectDirs::from("io", "ButzIndustries", "MoneyMan")
-        .map(|dirs| path::Path::new(dirs.data_dir()).join("acc.json"))
+    app::Account::default_path()
 }
 
 /// Wraps many demo/test apps into one.

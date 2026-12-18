@@ -164,12 +164,19 @@ impl Account {
     /**
      * The new function is the "constructor" for an Account.
      */
+    /// The design-intended default account location:
+    /// `<data_dir>/acc.json` (ProjectDirs for "ButzIndustries/MoneyMan",
+    /// e.g. `%APPDATA%\ButzIndustries\MoneyMan\data` on Windows). Returns
+    /// `None` when the platform data directory cannot be resolved.
+    pub fn default_path() -> Option<path::PathBuf> {
+        ProjectDirs::from("io", "ButzIndustries", "MoneyMan")
+            .map(|dirs| path::Path::new(dirs.data_dir()).join("acc.json"))
+    }
+
     pub fn new() -> Result<Account, Box<dyn error::Error>> {
         // Default account location is
         // %USERPROFILE%\AppData\Roaming\ButzIndustries\MoneyMan\data\acc.json
-        let dirs = ProjectDirs::from("io", "ButzIndustries", "MoneyMan")
-            .ok_or("could not determine the project data directory")?;
-        let path = path::Path::new(dirs.data_dir()).join("acc.json");
+        let path = Self::default_path().ok_or("could not determine the project data directory")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -280,11 +287,8 @@ impl Account {
     /// after a fully successful save.
     pub fn save_as(&mut self, acc_path: &path::Path) -> Result<(), Box<dyn error::Error>> {
         // 1) Serialize BEFORE touching the destination or any in-memory state.
-        //    A staged copy records the destination in the on-disk `path` field
-        //    without mutating `self`.
-        let mut staged = self.clone();
-        staged.path = acc_path.to_path_buf();
-        let bytes = serde_json::to_vec(&staged)?;
+        //    (`path` is runtime-only and never serialized.)
+        let bytes = serde_json::to_vec(self)?;
 
         // 2-5) Atomic write (see atomic_write_bytes for platform semantics).
         atomic_write_bytes(acc_path, &bytes)?;

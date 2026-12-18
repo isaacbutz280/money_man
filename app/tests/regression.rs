@@ -1957,6 +1957,19 @@ fn open_reads_from_supplied_path_and_never_writes() {
 }
 
 #[test]
+fn open_on_nonexistent_path_returns_err() {
+    // open() must honor its path argument and fail cleanly (no writes, no
+    // panic) when the file does not exist.
+    let missing = temp_dest("persist_missing");
+    match Account::open(missing.clone()) {
+        Err(AccountError::Io { path, .. }) => assert_eq!(path, missing),
+        other => panic!("expected Io error, got {:?}", other),
+    }
+    // Nothing was created at the missing path.
+    assert!(!missing.exists());
+}
+
+#[test]
 fn save_writes_to_current_path() {
     let (mut acc, dst) = migrated_account("persist_save");
     acc.get_portfolio_mut().add_vope("Rent", m(100000)).unwrap();
