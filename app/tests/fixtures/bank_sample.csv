@@ -1,0 +1,9 @@
+Date,Description,Amount
+01/15/2024,Local Market,-28.90
+01/16/2024,Paycheck Direct Deposit,"$1,422.51"
+13/45/2024,Bad Date Row,-5.00
+01/18/2024,Bad Amount Row,not-money
+01/19/2024,Short Row
+01/20/2024,Extra    internal    spaces,-1.50
+01/21/2024,Coffee,-4.75
+01/23/2024,,-3.00
