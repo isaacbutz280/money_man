@@ -132,6 +132,13 @@ pub fn validate_account(account: &Account) -> ValidationReport {
     let ignore = port.view_ignore();
     let canonical = port.view_transactions();
     let users = account.get_users();
+    // Pending ids as a lookup set (freshly imported transactions are
+    // legitimately unallocated while they wait for assignment).
+    let pending_set: std::collections::HashSet<&str> = port
+        .view_pending_transaction_ids()
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
 
     // --- schema version -------------------------------------------------
     if account.schema_version() != crate::SCHEMA_VERSION {
@@ -324,15 +331,33 @@ pub fn validate_account(account: &Account) -> ValidationReport {
 
     // --- pending queue ---------------------------------------------------
     for id in port.view_pending_transaction_ids() {
-        if !canonical.contains_key(id) {
-            report.push(
-                Severity::Error,
-                "missing_pending_transaction",
-                format!(
-                    "pending transaction id {:?} is not in the canonical collection",
-                    id
-                ),
-            );
+        match canonical.get(id) {
+            None => {
+                report.push(
+                    Severity::Error,
+                    "missing_pending_transaction",
+                    format!(
+                        "pending transaction id {:?} is not in the canonical collection",
+                        id
+                    ),
+                );
+            }
+            Some(transaction::Transaction::Bank(b)) => {
+                // A pending transaction must not carry allocations yet:
+                // assignment moves it out of the queue in the same step.
+                if !b.allocations.is_empty() {
+                    report.push(
+                        Severity::Error,
+                        "pending_transaction_allocated",
+                        format!(
+                            "pending transaction {:?} has {} allocation(s); pending transactions must be unallocated",
+                            id,
+                            b.allocations.len()
+                        ),
+                    );
+                }
+            }
+            Some(_) => {}
         }
     }
 
@@ -400,12 +425,17 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                 .allocations
                 .values()
                 .fold(Money::ZERO, |acc, a| acc + a.amount);
-            if b.allocations.is_empty() && !ignore.transaction_ids.contains(id) {
+            if b.allocations.is_empty()
+                && !ignore.transaction_ids.contains(id)
+                && !pending_set.contains(id.as_str())
+            {
+                // Unallocated and neither pending nor ignored: the account
+                // would never know where this money went.
                 report.push(
-                    Severity::Warning,
+                    Severity::Error,
                     "transaction_unallocated",
                     format!(
-                        "canonical transaction {:?} is not referenced by any envelope",
+                        "canonical transaction {:?} is not referenced by any envelope, is not pending, and is not in the ignore bucket",
                         t
                     ),
                 );

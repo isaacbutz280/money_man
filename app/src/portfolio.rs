@@ -177,6 +177,37 @@ impl Portfolio {
     // Mutations
     // ------------------------------------------------------------------
 
+    /// Catalogues a freshly imported bank record under its fingerprint id and
+    /// appends the id to the pending queue (Phase 3 CSV import). Crate-
+    /// internal: callers must have checked [`Self::contains_transaction`
+    /// ] first (the id must be unknown to the portfolio).
+    pub(crate) fn catalog_pending_transaction(
+        &mut self,
+        id: String,
+        tx: transaction::Transaction,
+    ) {
+        self.transactions.insert(id.clone(), tx);
+        self.pending_transaction_ids.push(id);
+    }
+
+    /// Re-sorts the pending queue oldest-first by `(date, id)` (Phase 3:
+    /// this replaces the old newest-first LIFO behavior). Records missing
+    /// from the canonical collection (flagged by validation) sort last by
+    /// id. Crate-internal: called after imports.
+    pub(crate) fn sort_pending_transaction_ids(&mut self) {
+        self.pending_transaction_ids.sort_by(|a, b| {
+            let date_of = |id: &String| self.transactions.get(id).map(|t| t.date());
+            match (date_of(a), date_of(b)) {
+                (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+                // Records missing from the canonical collection (a state
+                // validation flags) sort last, by id.
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, None) => a.cmp(b),
+            }
+        });
+    }
+
     /// Adds a new vope to the Portfolio.
     ///
     /// Returns `Ok(())` on success. The envelope id is the slug of the name

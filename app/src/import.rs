@@ -188,6 +188,29 @@ pub fn parse_bank_csv<R: Read>(reader: R) -> ParsedCsv {
     out
 }
 
+/// Outcome of importing a bank CSV into an account's pending queue.
+///
+/// Semantics:
+/// * `rows_read` — data rows seen (header excluded). Every data row ends up
+///   either usable or rejected exactly once, so
+///   `rows_read == parsed.rows.len() + parsed.errors.len()`.
+/// * `imported` — rows newly catalogued into `transactions` and appended to
+///   `pending_transaction_ids`.
+/// * `already_known` — rows whose fingerprint id was already known to the
+///   account (canonical collection, Ignore bucket, or pending queue).
+/// * `duplicate_in_file` — rows whose id first appeared earlier in THIS
+///   file (the first occurrence wins; later ones are skipped).
+/// * `row_errors` — every rejected row (bad date/amount/column count/empty
+///   description), in file order.
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub rows_read: usize,
+    pub imported: usize,
+    pub already_known: usize,
+    pub duplicate_in_file: usize,
+    pub row_errors: Vec<RowError>,
+}
+
 /// Path-based wrapper: opens `path` and parses it. Only a genuinely
 /// unreadable file produces [`ImportError`]; row problems are returned in
 /// [`ParsedCsv::errors`].

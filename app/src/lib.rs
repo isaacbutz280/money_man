@@ -1,5 +1,6 @@
 // Library Imports
 use directories::ProjectDirs;
+use import::ImportReport;
 use log;
 use serde;
 use serde_json;
@@ -350,6 +351,84 @@ impl Account {
     /// Known users, keyed by user id.
     pub fn get_users(&self) -> &BTreeMap<String, User> {
         &self.users
+    }
+
+    /// Imports a bank CSV file into the pending queue (Phase 3).
+    ///
+    /// Rows are classified by fingerprint id: `already_known` (canonical
+    /// collection, Ignore bucket, or pending queue), `duplicate_in_file`
+    /// (first occurrence in this file wins), or new (catalogued as a bank
+    /// transaction with empty allocations and queued as pending). The
+    /// pending queue is re-sorted oldest-first by `(date, id)` afterwards.
+    ///
+    /// Does NOT save: the caller persists when ready (or uses
+    /// [`Self::import_csv_and_save`]). Row-level parse problems never abort
+    /// the import; they are reported in [`ImportReport::row_errors`].
+    pub fn import_csv(&mut self, path: &path::Path) -> Result<ImportReport, import::ImportError> {
+        let parsed = import::parse_bank_csv_path(path)?;
+        Ok(self.import_parsed_csv(&parsed))
+    }
+
+    /// Reader-based variant of [`Self::import_csv`] (tests and callers that
+    /// already hold the bytes). Top-level infallible: row problems are
+    /// reported in [`ImportReport::row_errors`].
+    pub fn import_csv_reader<R: std::io::Read>(&mut self, reader: R) -> ImportReport {
+        let parsed = import::parse_bank_csv(reader);
+        self.import_parsed_csv(&parsed)
+    }
+
+    /// Imports a CSV and saves once. If the save fails the error is returned
+    /// (the in-memory import has already been applied; the caller may retry
+    /// the save). The atomic write guarantees the previous file is left
+    /// untouched on failure.
+    pub fn import_csv_and_save(
+        &mut self,
+        path: &path::Path,
+    ) -> Result<ImportReport, Box<dyn error::Error>> {
+        let report = self.import_csv(path)?;
+        self.save()?;
+        Ok(report)
+    }
+
+    /// Shared classify-and-insert logic for the two import entry points.
+    fn import_parsed_csv(&mut self, parsed: &import::ParsedCsv) -> ImportReport {
+        let mut report = ImportReport {
+            rows_read: parsed.rows.len() + parsed.errors.len(),
+            row_errors: parsed.errors.clone(),
+            ..Default::default()
+        };
+        let mut seen_in_file: std::collections::HashSet<String> = Default::default();
+        for row in &parsed.rows {
+            let id = fingerprint::transaction_id(row.date, &row.description, row.amount);
+            // In-file duplicates are checked FIRST: the first occurrence of
+            // an id is kept even when it is brand new (so the second copy is
+            // a duplicate, not "already known").
+            if !seen_in_file.insert(id.clone()) {
+                report.duplicate_in_file += 1;
+                continue;
+            }
+            if self.port.contains_transaction(&id) {
+                report.already_known += 1;
+                continue;
+            }
+            let tx =
+                transaction::Transaction::new(row.date, row.description.clone(), row.amount);
+            self.port.catalog_pending_transaction(id, tx);
+            report.imported += 1;
+        }
+        // Pending queue is oldest-first by (date, id).
+        self.port.sort_pending_transaction_ids();
+        report
+    }
+
+    /// Ids of transactions awaiting assignment, oldest-first by `(date, id)`.
+    pub fn pending_ids(&self) -> &[String] {
+        self.port.view_pending_transaction_ids()
+    }
+
+    /// Canonical transaction record by fingerprint id, if present.
+    pub fn get_transaction(&self, id: &str) -> Option<&transaction::Transaction> {
+        self.port.view_transactions().get(id)
     }
 }
 
