@@ -53,6 +53,9 @@ pub enum AssignError {
     /// The transaction is not in the pending queue (already assigned, or
     /// already ignored).
     NotPending(String),
+    /// The transaction is pending; reassign/unassign require an assigned or
+    /// ignored transaction (Phase 4 editing).
+    NotAssigned(String),
     /// A selected envelope does not exist.
     UnknownEnvelope(EnvelopeId),
     /// `assigned_by` references an unknown user id.
@@ -78,6 +81,11 @@ impl fmt::Display for AssignError {
             AssignError::NotPending(id) => write!(
                 f,
                 "transaction {:?} is not pending (already assigned or ignored)",
+                id
+            ),
+            AssignError::NotAssigned(id) => write!(
+                f,
+                "transaction {:?} is pending; only assigned or ignored transactions can be reassigned or unassigned",
                 id
             ),
             AssignError::UnknownEnvelope(id) => write!(f, "unknown envelope {:?}", id),

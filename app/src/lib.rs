@@ -594,6 +594,103 @@ impl Account {
         })
     }
 
+    /// Replaces the allocation plan of an already-assigned or ignored
+    /// transaction (Phase 4 editing). Reuses the share math and the same
+    /// validation errors as [`Self::assign_transaction_v2`]; a pending
+    /// transaction is refused with [`AssignError::NotAssigned`]. `note`
+    /// follows the Phase 4 convention: `None` leaves the note unchanged,
+    /// `Some("")` clears it to `None`. All-or-nothing: an `Assignment` undo
+    /// entry is pushed only on success (stack capped at 50).
+    pub fn reassign_transaction(
+        &mut self,
+        tx_id: &str,
+        spec: AssignSpec,
+        user: Option<&str>,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AssignOutcome, AssignError> {
+        // ---- validation (no mutation yet) ----
+        let amount = match self.port.view_transactions().get(tx_id) {
+            None => return Err(AssignError::UnknownTransaction(tx_id.to_string())),
+            Some(tx) => tx.amount(),
+        };
+        match self.port.state_of(tx_id) {
+            Some(portfolio::TxState::Pending) => {
+                return Err(AssignError::NotAssigned(tx_id.to_string()))
+            }
+            Some(portfolio::TxState::Assigned) | Some(portfolio::TxState::Ignored) => {}
+            None => return Err(AssignError::NotPending(tx_id.to_string())),
+        }
+        if let Some(u) = user {
+            if !self.users.contains_key(u) {
+                return Err(AssignError::UnknownUser(u.to_string()));
+            }
+        }
+        let plan = match &spec {
+            AssignSpec::Ignore => AssignPlan {
+                shares: Vec::new(),
+                ignore: true,
+            },
+            _ => AssignPlan {
+                shares: assign::compute_shares(amount, &spec)?,
+                ignore: false,
+            },
+        };
+        let note_change = match note {
+            None => portfolio::NoteChange::Leave,
+            Some(s) => portfolio::NoteChange::Set(normalize_note(Some(s))),
+        };
+        // ---- mutate (portfolio re-validates envelopes/overflow) ----
+        let allocations = plan.shares.clone();
+        let ignored = plan.ignore;
+        self.port
+            .replace_assignment(tx_id, Some(&plan), user, &now.to_rfc3339(), note_change)?;
+        Ok(AssignOutcome {
+            transaction_id: tx_id.to_string(),
+            allocations,
+            ignored,
+        })
+    }
+
+    /// Returns an assigned or ignored transaction to the pending queue
+    /// (Phase 4 editing), clearing its allocations. Reuses the same
+    /// validation errors as [`Self::assign_transaction_v2`]; a pending
+    /// transaction is refused with [`AssignError::NotAssigned`]. The note is
+    /// left unchanged. All-or-nothing: an `Assignment` undo entry is pushed
+    /// only on success (stack capped at 50).
+    pub fn unassign_transaction(
+        &mut self,
+        tx_id: &str,
+        user: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<AssignOutcome, AssignError> {
+        // ---- validation (no mutation yet) ----
+        match self.port.view_transactions().get(tx_id) {
+            None => return Err(AssignError::UnknownTransaction(tx_id.to_string())),
+            Some(_) => {}
+        }
+        match self.port.state_of(tx_id) {
+            Some(portfolio::TxState::Pending) => {
+                return Err(AssignError::NotAssigned(tx_id.to_string()))
+            }
+            Some(portfolio::TxState::Assigned) | Some(portfolio::TxState::Ignored) => {}
+            None => return Err(AssignError::NotPending(tx_id.to_string())),
+        }
+        if let Some(u) = user {
+            if !self.users.contains_key(u) {
+                return Err(AssignError::UnknownUser(u.to_string()));
+            }
+        }
+        // ---- mutate: plan == None means "return to pending" ----
+        self.port
+            .replace_assignment(tx_id, None, user, &now.to_rfc3339(), portfolio::NoteChange::Leave)?;
+        Ok(AssignOutcome {
+            transaction_id: tx_id.to_string(),
+            allocations: Vec::new(),
+            ignored: false,
+        })
+    }
+
     /// Sets or clears the note on a canonical transaction (pending or
     /// assigned). Empty or whitespace-only notes are stored as `None`.
     pub fn set_note(&mut self, tx_id: &str, note: Option<String>) -> Result<(), AssignError> {

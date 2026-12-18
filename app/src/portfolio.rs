@@ -94,6 +94,17 @@ pub enum TxState {
     Ignored,
 }
 
+/// How an edit operation (Phase 4 reassign/unassign) treats the note on a
+/// canonical transaction. `note: None` on the public API means "leave the
+/// note unchanged"; `Some("")` clears it to `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoteChange {
+    /// Leave the current note exactly as it is.
+    Leave,
+    /// Replace the note with this value (`None` clears it).
+    Set(Option<String>),
+}
+
 /// One undoable operation (Phase 3 feature; Phase 2b defines the type, serde
 /// and validation only — no operations push onto the stack yet).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,6 +613,220 @@ impl Portfolio {
             transaction_id: tx_id,
             restored_state: before_state,
         })
+    }
+
+    /// Phase 4: replaces the allocation plan of an already-assigned or
+    /// ignored transaction (reassignment) or returns it to the pending
+    /// queue (`plan == None`, unassignment). All validation happens in
+    /// `Account::reassign_transaction` / `Account::unassign_transaction`
+    /// BEFORE this runs; the balance checks below are re-checked so the
+    /// method is safe on its own, but on any error nothing is mutated.
+    ///
+    /// Effects: the old allocation is removed from its envelopes (balance
+    /// and index), the new plan is applied (balance, index, attribution on
+    /// the canonical record), the ignore bucket and the pending queue are
+    /// updated as needed, the note follows `note_change`, and an
+    /// `Assignment` undo entry is pushed (stack capped at 50).
+    pub(crate) fn replace_assignment(
+        &mut self,
+        tx_id: &str,
+        plan: Option<&AssignPlan>,
+        user: Option<&str>,
+        now_rfc3339: &str,
+        note_change: NoteChange,
+    ) -> Result<(), AssignError> {
+        // ---- validation & snapshot (no mutation yet) ------------------
+        let tx = self
+            .transactions
+            .get(tx_id)
+            .ok_or_else(|| AssignError::UnknownTransaction(tx_id.to_string()))?;
+        let transaction::Transaction::Bank(bank) = tx else {
+            return Err(AssignError::NotPending(tx_id.to_string()));
+        };
+        let amount = bank.amount;
+        let before_state = self
+            .state_of(tx_id)
+            .ok_or_else(|| AssignError::NotPending(tx_id.to_string()))?;
+        if before_state == TxState::Pending {
+            return Err(AssignError::NotAssigned(tx_id.to_string()));
+        }
+        let before_allocations: BTreeMap<String, Money> = bank
+            .allocations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.amount))
+            .collect();
+        let before_details = if before_state == TxState::Assigned {
+            Some(bank.allocations.clone())
+        } else {
+            None
+        };
+        let before_note = current_note(tx);
+
+        // Envelope existence for the new plan.
+        if let Some(plan) = plan {
+            for (env_id, _) in &plan.shares {
+                if !self.envelopes.contains_key(env_id) {
+                    return Err(AssignError::UnknownEnvelope(env_id.clone()));
+                }
+            }
+        }
+        // Net balance deltas, checked before any mutation.
+        let mut deltas: BTreeMap<String, Money> = BTreeMap::new();
+        for (env_id, amt) in &before_allocations {
+            let slot = deltas.entry(env_id.clone()).or_insert(Money::ZERO);
+            *slot = slot
+                .checked_sub(amt)
+                .ok_or_else(|| AssignError::OverflowOrInvalid("balance delta overflow".to_string()))?;
+        }
+        if let Some(plan) = plan {
+            for (env_id, share) in &plan.shares {
+                let slot = deltas.entry(env_id.clone()).or_insert(Money::ZERO);
+                *slot = slot
+                    .checked_add(share)
+                    .ok_or_else(|| AssignError::OverflowOrInvalid("balance delta overflow".to_string()))?;
+            }
+        }
+        for (env_id, delta) in &deltas {
+            let env = self
+                .envelopes
+                .get(env_id)
+                .ok_or_else(|| AssignError::UnknownEnvelope(env_id.clone()))?;
+            env.actual_amount
+                .checked_add(delta)
+                .ok_or_else(|| AssignError::OverflowOrInvalid("envelope balance overflow".to_string()))?;
+        }
+        let mut ignore_actual = self.ignore.actual_amount;
+        if before_state == TxState::Ignored {
+            ignore_actual = ignore_actual
+                .checked_sub(&amount)
+                .ok_or_else(|| AssignError::OverflowOrInvalid("ignore bucket overflow".to_string()))?;
+        }
+        if let Some(plan) = plan {
+            if plan.ignore {
+                ignore_actual = ignore_actual
+                    .checked_add(&amount)
+                    .ok_or_else(|| AssignError::OverflowOrInvalid("ignore bucket overflow".to_string()))?;
+            }
+        }
+
+        // ---- mutate ----------------------------------------------------
+        // 1. Leave the ignore bucket if we were ignoring.
+        if before_state == TxState::Ignored {
+            if let Some(pos) = self.ignore.transaction_ids.iter().position(|id| id == tx_id) {
+                self.ignore.transaction_ids.remove(pos);
+                if pos < self.ignore.allocations.len() {
+                    self.ignore.allocations.remove(pos);
+                }
+            }
+        }
+        // 2. Envelope balances (net deltas; pre-checked above).
+        for (env_id, delta) in &deltas {
+            if *delta == Money::ZERO {
+                continue;
+            }
+            if let Some(env) = self.envelopes.get_mut(env_id) {
+                env.actual_amount = env
+                    .actual_amount
+                    .checked_add(delta)
+                    .ok_or_else(|| AssignError::OverflowOrInvalid("envelope balance overflow".to_string()))?;
+            }
+        }
+        // 3. Envelope indexes: drop the id where the old plan allocated it
+        //    and the new plan does not; add it where the new plan does.
+        //    (Unassignment, `plan == None`, only removes.)
+        let new_ids: Vec<&str> = match plan {
+            Some(plan) if !plan.ignore => plan.shares.iter().map(|(id, _)| id.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        for env_id in before_allocations.keys() {
+            if !new_ids.contains(&env_id.as_str()) {
+                if let Some(env) = self.envelopes.get_mut(env_id) {
+                    env.transaction_ids.retain(|id| id != tx_id);
+                }
+            }
+        }
+        if let Some(plan) = plan {
+            if !plan.ignore {
+                for (env_id, _) in &plan.shares {
+                    if let Some(env) = self.envelopes.get_mut(env_id) {
+                        if !env.transaction_ids.iter().any(|id| id == tx_id) {
+                            env.transaction_ids.push(tx_id.to_string());
+                        }
+                    }
+                    self.sort_transaction_ids(env_id);
+                }
+            }
+        }
+        // 4. Canonical record: replace the allocation map (empty for the
+        //    ignore convention), with attribution on the new shares.
+        if let Some(tx) = self.transactions.get_mut(tx_id) {
+            if let Some(map) = tx.bank_allocations_mut() {
+                map.clear();
+                if let Some(plan) = plan {
+                    if !plan.ignore {
+                        for (env_id, share) in &plan.shares {
+                            map.insert(
+                                env_id.clone(),
+                                transaction::EnvelopeAllocation {
+                                    amount: *share,
+                                    assigned_by: user.map(str::to_string),
+                                    assigned_at: Some(now_rfc3339.to_string()),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            match note_change {
+                NoteChange::Leave => {}
+                NoteChange::Set(note) => match tx {
+                    transaction::Transaction::Bank(b) => b.note = note,
+                    transaction::Transaction::EnvelopeTransfer(t) => t.note = note,
+                },
+            }
+        }
+        // 5. Ignore bucket: reference + balance for a new ignore routing;
+        //    unassignment returns the id to the pending queue instead.
+        if let Some(plan) = plan {
+            if plan.ignore {
+                self.ignore.push_allocation(tx_id.to_string(), amount);
+            }
+        } else {
+            self.pending_transaction_ids.push(tx_id.to_string());
+            self.sort_pending_transaction_ids();
+        }
+        self.ignore.actual_amount = ignore_actual;
+        // 6. Undo entry (details let undo restore attribution).
+        let after_allocations: BTreeMap<String, Money> = match plan {
+            Some(plan) if !plan.ignore => plan
+                .shares
+                .iter()
+                .map(|(id, share)| (id.clone(), *share))
+                .collect(),
+            _ => BTreeMap::new(),
+        };
+        let after_state = match plan {
+            Some(plan) if plan.ignore => TxState::Ignored,
+            Some(_) => TxState::Assigned,
+            None => TxState::Pending,
+        };
+        let after_note = self.transactions.get(tx_id).map(current_note).unwrap_or(None);
+        self.undo_stack.push(UndoEntry::Assignment {
+            transaction_id: tx_id.to_string(),
+            performed_by: user.map(str::to_string),
+            performed_at: now_rfc3339.to_string(),
+            before_state: Some(before_state),
+            after_state: Some(after_state),
+            before_allocations,
+            after_allocations,
+            before_note,
+            after_note,
+            before_allocation_details: before_details,
+        });
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        Ok(())
     }
 
     /// Sets or clears the note on a canonical transaction (bank or
