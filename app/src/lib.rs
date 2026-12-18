@@ -1,4 +1,6 @@
 // Library Imports
+use assign::{AssignError, AssignOutcome, AssignPlan, AssignSpec};
+use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
 use import::ImportReport;
 use log;
@@ -13,6 +15,7 @@ use std::{
 };
 
 // Define and re-export crate modules
+pub mod assign;
 pub mod envelope;
 pub mod fingerprint;
 pub mod import;
@@ -430,6 +433,142 @@ impl Account {
     pub fn get_transaction(&self, id: &str) -> Option<&transaction::Transaction> {
         self.port.view_transactions().get(id)
     }
+
+    /// Assigns a pending transaction (Phase 3).
+    ///
+    /// Validate-then-mutate, all-or-nothing: every precondition (transaction
+    /// exists and is pending, user exists, selection is valid, shares sum
+    /// exactly, no balance overflow) is checked BEFORE any state changes, so
+    /// a refused assignment leaves the account exactly as it was.
+    ///
+    /// On success: allocations with attribution (`assigned_by`/`assigned_at`)
+    /// are written, the id leaves the pending queue, envelope balances and
+    /// transaction indexes update (Ignore routing goes to the Ignore bucket),
+    /// an optional note is stored, and one `Assignment` undo entry is pushed
+    /// (stack capped at 50, oldest dropped).
+    pub fn assign_transaction_v2(
+        &mut self,
+        tx_id: &str,
+        spec: AssignSpec,
+        user: Option<&str>,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AssignOutcome, AssignError> {
+        // ---- validation (no mutation yet) ----
+        let amount = match self.port.view_transactions().get(tx_id) {
+            None => return Err(AssignError::UnknownTransaction(tx_id.to_string())),
+            Some(tx) => tx.amount(),
+        };
+        if !self
+            .port
+            .view_pending_transaction_ids()
+            .iter()
+            .any(|id| id == tx_id)
+        {
+            return Err(AssignError::NotPending(tx_id.to_string()));
+        }
+        if let Some(u) = user {
+            if !self.users.contains_key(u) {
+                return Err(AssignError::UnknownUser(u.to_string()));
+            }
+        }
+
+        let plan = match &spec {
+            AssignSpec::Ignore => AssignPlan {
+                shares: Vec::new(),
+                ignore: true,
+            },
+            _ => AssignPlan {
+                shares: assign::compute_shares(amount, &spec)?,
+                ignore: false,
+            },
+        };
+
+        // Envelope existence and overflow are checked before anything moves.
+        for (env_id, share) in &plan.shares {
+            let env = self
+                .port
+                .view_vopes()
+                .get(env_id)
+                .ok_or_else(|| AssignError::UnknownEnvelope(env_id.clone()))?;
+            env.actual_amount
+                .checked_add(share)
+                .ok_or_else(|| {
+                    AssignError::OverflowOrInvalid(format!(
+                        "envelope {:?} balance would overflow",
+                        env_id
+                    ))
+                })?;
+        }
+        if plan.ignore {
+            self.port
+                .view_ignore()
+                .actual_amount
+                .checked_add(&amount)
+                .ok_or_else(|| {
+                    AssignError::OverflowOrInvalid("ignore bucket balance would overflow".to_string())
+                })?;
+        }
+
+        // ---- mutate ----
+        let note = normalize_note(note);
+        let allocations = plan.shares.clone();
+        let ignored = plan.ignore;
+        self.port
+            .apply_assignment(tx_id, &plan, user, &now.to_rfc3339(), note);
+        Ok(AssignOutcome {
+            transaction_id: tx_id.to_string(),
+            allocations,
+            ignored,
+        })
+    }
+
+    /// Sets or clears the note on a canonical transaction (pending or
+    /// assigned). Empty or whitespace-only notes are stored as `None`.
+    pub fn set_note(&mut self, tx_id: &str, note: Option<String>) -> Result<(), AssignError> {
+        self.port.set_transaction_note(tx_id, normalize_note(note))
+    }
+
+    /// Registers a user. The id must be non-empty and unique; `username` and
+    /// `display_name` are stored as given.
+    pub fn add_user(
+        &mut self,
+        id: &str,
+        username: &str,
+        display_name: &str,
+    ) -> Result<(), Box<dyn error::Error>> {
+        if id.trim().is_empty() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "user id must not be empty",
+            )));
+        }
+        if self.users.contains_key(id) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("user {:?} already exists", id),
+            )));
+        }
+        self.users.insert(
+            id.to_string(),
+            User {
+                username: username.to_string(),
+                display_name: display_name.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// All registered users, keyed by id.
+    pub fn users(&self) -> &BTreeMap<String, User> {
+        &self.users
+    }
+}
+
+/// Notes normalize to `None` when empty or whitespace-only.
+fn normalize_note(note: Option<String>) -> Option<String> {
+    note.map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
 }
 
 /// Atomically writes `bytes` to `acc_path`.

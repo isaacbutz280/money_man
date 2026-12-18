@@ -32,7 +32,7 @@
 //! [`crate::validation::validate_balances`] reports this as a diagnostic,
 //! never as an error and never auto-repairing it.
 
-use crate::{envelope, money::Money, transaction, vope};
+use crate::{assign::{AssignError, AssignPlan}, envelope, money::Money, transaction, vope};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -73,6 +73,18 @@ pub enum UndoEntry {
     Assign {
         transaction_id: String,
         envelope_id: String,
+    },
+    /// Undo a Phase 3 assignment. `before_allocations` is always empty
+    /// (assignments only consume pending transactions, which start
+    /// unallocated); `after_allocations` records the state the undo must
+    /// restore. `performed_by` is `None` for anonymous assignments.
+    #[serde(rename = "assignment")]
+    Assignment {
+        transaction_id: String,
+        performed_by: Option<String>,
+        performed_at: String,
+        before_allocations: BTreeMap<String, Money>,
+        after_allocations: BTreeMap<String, Money>,
     },
     /// Undo a balance transfer between two envelopes.
     #[serde(rename = "transfer")]
@@ -206,6 +218,115 @@ impl Portfolio {
                 (None, None) => a.cmp(b),
             }
         });
+    }
+
+    /// Applies a fully validated assignment plan (Phase 3). All validation
+    /// (existence, pending status, selection, user, overflow) happens in
+    /// `Account::assign_transaction_v2` BEFORE this runs, so this method
+    /// only mutates — it never fails partway.
+    ///
+    /// Effects: allocations with attribution are written to the canonical
+    /// record (Ignore routing leaves the record's allocation map empty and
+    /// references the transaction from the Ignore bucket, matching the
+    /// migration convention); the id leaves the pending queue; envelope
+    /// actual amounts and `(date, id)`-sorted transaction indexes update;
+    /// an optional note is stored; and an `Assignment` undo entry is pushed
+    /// (stack capped at 50 entries, oldest dropped first).
+    pub(crate) fn apply_assignment(
+        &mut self,
+        tx_id: &str,
+        plan: &AssignPlan,
+        user: Option<&str>,
+        now_rfc3339: &str,
+        note: Option<String>,
+    ) {
+        let amount = match self.transactions.get(tx_id) {
+            Some(tx) => tx.amount(),
+            // Callers validate existence first; unreachable in practice.
+            None => return,
+        };
+
+        let mut after_allocations: BTreeMap<String, Money> = BTreeMap::new();
+
+        if plan.ignore {
+            // Ignore convention: the canonical record keeps an empty
+            // allocation map; the Ignore bucket carries the reference and
+            // the amount.
+            self.ignore.push_allocation(tx_id.to_string(), amount);
+            self.ignore.actual_amount += amount;
+        } else {
+            for (env_id, share) in &plan.shares {
+                if let Some(env) = self.envelopes.get_mut(env_id) {
+                    env.actual_amount += *share;
+                    if !env.transaction_ids.contains(&tx_id.to_string()) {
+                        env.transaction_ids.push(tx_id.to_string());
+                    }
+                }
+                self.sort_transaction_ids(env_id);
+                after_allocations.insert(env_id.clone(), *share);
+            }
+        }
+
+        if let Some(tx) = self.transactions.get_mut(tx_id) {
+            if let Some(map) = tx.bank_allocations_mut() {
+                // Pending transactions are unallocated; replace deterministically.
+                map.clear();
+                if !plan.ignore {
+                    for (env_id, share) in &plan.shares {
+                        map.insert(
+                            env_id.clone(),
+                            transaction::EnvelopeAllocation {
+                                amount: *share,
+                                assigned_by: user.map(str::to_string),
+                                assigned_at: Some(now_rfc3339.to_string()),
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(note) = note {
+                match tx {
+                    transaction::Transaction::Bank(bank) => bank.note = Some(note),
+                    transaction::Transaction::EnvelopeTransfer(transfer) => {
+                        transfer.note = Some(note)
+                    }
+                }
+            }
+        }
+
+        self.pending_transaction_ids.retain(|id| id != tx_id);
+
+        self.undo_stack.push(UndoEntry::Assignment {
+            transaction_id: tx_id.to_string(),
+            performed_by: user.map(str::to_string),
+            performed_at: now_rfc3339.to_string(),
+            before_allocations: BTreeMap::new(),
+            after_allocations,
+        });
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    /// Sets or clears the note on a canonical transaction (bank or
+    /// envelope-transfer). Returns `AssignError::UnknownTransaction` when
+    /// the id is unknown.
+    pub(crate) fn set_transaction_note(
+        &mut self,
+        tx_id: &str,
+        note: Option<String>,
+    ) -> Result<(), AssignError> {
+        match self.transactions.get_mut(tx_id) {
+            None => Err(AssignError::UnknownTransaction(tx_id.to_string())),
+            Some(transaction::Transaction::Bank(bank)) => {
+                bank.note = note;
+                Ok(())
+            }
+            Some(transaction::Transaction::EnvelopeTransfer(transfer)) => {
+                transfer.note = note;
+                Ok(())
+            }
+        }
     }
 
     /// Adds a new vope to the Portfolio.
@@ -398,6 +519,10 @@ impl Portfolio {
             self.transactions
                 .insert(canonical_id.clone(), trans.clone());
         }
+        // A transaction leaves the pending queue as soon as it is assigned
+        // (Phase 3 queue semantics; the legacy path honors it too).
+        self.pending_transaction_ids
+            .retain(|id| id != &canonical_id);
 
         // Apply allocations. Overflow here is physically impossible (it would
         // require a balance within one share of i64::MAX minor units, i.e.
@@ -524,7 +649,7 @@ impl Portfolio {
 /// the leftover minor units to the largest remainders (ties: earliest index).
 /// The result always sums exactly to `amount_minor`. `weights` must not be
 /// empty and must not sum to zero (callers guarantee this).
-fn split_amount_minor(amount_minor: i64, weights: &[i128]) -> Vec<i64> {
+pub(crate) fn split_amount_minor(amount_minor: i64, weights: &[i128]) -> Vec<i64> {
     let total: i128 = weights.iter().sum();
     debug_assert!(total > 0);
     let amount = amount_minor as i128;
