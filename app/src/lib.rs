@@ -11,6 +11,7 @@ use std::{
 };
 
 // Define and re-export crate modules
+pub mod fingerprint;
 pub mod legacy;
 pub mod migration;
 pub mod money;
