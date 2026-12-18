@@ -37,10 +37,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{error, fmt};
 
-/// A legacy float amount wrapper (`{"amount": <f32>}`).
+/// A legacy float amount wrapper (`{"amount": <float>}`).
+///
+/// Read as `f64` (never `f32`): the legacy files were written from f64
+/// literals, and reading them back as f32 would introduce an avoidable
+/// second rounding step before the migration converts to minor units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LegacyDollar {
-    pub amount: f32,
+    pub amount: f64,
 }
 
 /// A legacy transaction string container. In v1 files transactions were stored

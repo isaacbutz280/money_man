@@ -99,7 +99,7 @@ pub enum MigrationError {
     /// A legacy amount cannot be represented as minor units (NaN/inf/overflow).
     AmountConversion {
         vope: String,
-        value: f32,
+        value: f64,
         error: MoneyError,
     },
     /// The built account failed structural validation (nothing was written).
@@ -411,8 +411,8 @@ fn collect_transactions(
 
 /// Converts a legacy float amount to minor units, mapping failures to a
 /// migration error with context.
-fn convert_legacy_amount(vope: &str, value: f32) -> Result<Money, MigrationError> {
-    Money::from_f64_rounded(value as f64).map_err(|e| MigrationError::AmountConversion {
+fn convert_legacy_amount(vope: &str, value: f64) -> Result<Money, MigrationError> {
+    Money::from_f64_rounded(value).map_err(|e| MigrationError::AmountConversion {
         vope: vope.to_string(),
         value,
         error: e,

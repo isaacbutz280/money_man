@@ -1,6 +1,6 @@
 //! Integer minor-unit money (Phase 2).
 //!
-//! `Money` replaces the legacy `f32`-backed `Dollar` type. All monetary values
+//! `Money` replaces the legacy float-backed `Dollar` type. All monetary values
 //! stored in an account are integer counts of USD minor units (cents); there is
 //! no authoritative floating-point money anywhere in the persistence layer.
 //!
@@ -12,7 +12,7 @@
 //!   with a [`MoneyError`]; **invalid input is never silently coerced to zero**.
 //! * [`Money::from_f64_rounded`] is the *only* sanctioned float entry point.
 //!   It is used exclusively by the legacy migration path, where envelope
-//!   amounts arrive as `f32` and must be converted to cents
+//!   amounts arrive as floats (`f64`) and must be converted to cents
 //!   (round-half-away-from-zero). It is documented as lossy and must never be
 //!   used for new data.
 //! * [`Money::from_legacy_decimal_str`] converts legacy transaction amount
@@ -22,8 +22,10 @@
 //!   most accurate recoverable value without panicking.
 //! * Overflow: any conversion or arithmetic that would leave the `i64`
 //!   minor-unit range is an error (or a `checked_*` method returning
-//!   `None`). Operators (`+`, `-`, unary `-`) panic on overflow in debug and
-//!   wrap in release; callers that must not panic use the checked variants.
+//!   `None`). Operators (`+`, `-`, unary `-`, `+=`, `-=`) panic on overflow
+//!   in ALL build modes (checked arithmetic + explicit panic; the release
+//!   profile additionally enables `overflow-checks`); callers that must not
+//!   panic use the checked variants.
 //! * Negatives are valid throughout (overdrawn envelopes, refunds, negative
 //!   budgets are all representable and are not rejected by any business rule).
 //!
@@ -370,36 +372,58 @@ impl<'de> Deserialize<'de> for Money {
     }
 }
 
+// The arithmetic operators below panic on `i64` overflow in ALL build modes
+// (checked ops + explicit panic), so a release build can never silently wrap
+// a monetary amount. Use `checked_add`/`checked_sub`/`checked_neg` when the
+// overflow is a handled case.
 impl ops::Add for Money {
     type Output = Money;
     fn add(self, rhs: Money) -> Money {
-        Money::from_minor_units(self.minor_units + rhs.minor_units)
+        Money::from_minor_units(
+            self.minor_units
+                .checked_add(rhs.minor_units)
+                .expect("Money addition overflowed i64 minor units"),
+        )
     }
 }
 
 impl ops::Sub for Money {
     type Output = Money;
     fn sub(self, rhs: Money) -> Money {
-        Money::from_minor_units(self.minor_units - rhs.minor_units)
+        Money::from_minor_units(
+            self.minor_units
+                .checked_sub(rhs.minor_units)
+                .expect("Money subtraction overflowed i64 minor units"),
+        )
     }
 }
 
 impl ops::Neg for Money {
     type Output = Money;
     fn neg(self) -> Money {
-        Money::from_minor_units(-self.minor_units)
+        Money::from_minor_units(
+            self.minor_units
+                .checked_neg()
+                .expect("Money negation overflowed i64 minor units"),
+        )
     }
 }
 
 impl ops::AddAssign for Money {
     fn add_assign(&mut self, rhs: Money) {
-        self.minor_units += rhs.minor_units;
+        self.minor_units = self
+            .minor_units
+            .checked_add(rhs.minor_units)
+            .expect("Money += overflowed i64 minor units");
     }
 }
 
 impl ops::SubAssign for Money {
     fn sub_assign(&mut self, rhs: Money) {
-        self.minor_units -= rhs.minor_units;
+        self.minor_units = self
+            .minor_units
+            .checked_sub(rhs.minor_units)
+            .expect("Money -= overflowed i64 minor units");
     }
 }
 
@@ -507,6 +531,48 @@ mod tests {
         assert!(Money::from_f64_rounded(f64::NAN).is_err());
         assert!(Money::from_f64_rounded(f64::INFINITY).is_err());
         assert!(Money::from_f64_rounded(1e18).is_err());
+    }
+
+    #[test]
+    fn legacy_float_precision_123456_78_is_exact() {
+        // Phase 2b step 4: legacy amounts are read as f64 (never f32), so a
+        // value that is representable to the cent converts exactly.
+        assert_eq!(
+            Money::from_f64_rounded(123456.78).unwrap().minor_units(),
+            12345678
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Money addition overflowed")]
+    fn add_panics_on_overflow() {
+        let _ = Money::from_minor_units(i64::MAX) + Money::from_minor_units(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Money subtraction overflowed")]
+    fn sub_panics_on_overflow() {
+        let _ = Money::from_minor_units(i64::MIN) - Money::from_minor_units(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Money negation overflowed")]
+    fn neg_panics_on_overflow() {
+        let _ = -Money::from_minor_units(i64::MIN);
+    }
+
+    #[test]
+    #[should_panic(expected = "Money += overflowed")]
+    fn add_assign_panics_on_overflow() {
+        let mut m = Money::from_minor_units(i64::MAX);
+        m += Money::from_minor_units(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Money -= overflowed")]
+    fn sub_assign_panics_on_overflow() {
+        let mut m = Money::from_minor_units(i64::MIN);
+        m -= Money::from_minor_units(1);
     }
 
     #[test]

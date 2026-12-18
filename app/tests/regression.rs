@@ -268,6 +268,52 @@ fn legacy_transaction_parsing_accepts_the_pipe_format() {
     );
 }
 
+#[test]
+fn legacy_amounts_are_read_as_f64_and_migrate_exactly() {
+    // Phase 2b step 4: the legacy float wrapper reads amounts as f64 (never
+    // f32). `123456.78` must migrate to exactly 12345678 minor units.
+    let json = r#"{
+        "port": {
+            "envelopes": [{
+                "name": "Big",
+                "budget": {"amount": 123456.78},
+                "actual_amount": {"amount": 123456.78},
+                "transactions": []
+            }],
+            "ignored": {
+                "name": "Ignore",
+                "budget": {"amount": 0.0},
+                "actual_amount": {"amount": 0.0},
+                "transactions": []
+            },
+            "budgeted": {"amount": 123456.78},
+            "holdings": {"amount": 123456.78}
+        },
+        "name": "Float Precision",
+        "date": "Today",
+        "path": ""
+    }"#;
+    let legacy: app::legacy::LegacyAccount = serde_json::from_str(json).unwrap();
+    // Compile-time + runtime proof the field is f64, not f32.
+    let _: f64 = legacy.port.envelopes[0].budget.amount;
+    assert_eq!(legacy.port.envelopes[0].budget.amount, 123456.78_f64);
+    assert_eq!(legacy.port.envelopes[0].actual_amount.amount, 123456.78_f64);
+
+    let src = write_legacy_json("float_precision", json);
+    let dst = temp_dest("float_precision_out");
+    let report = app::migration::migrate_legacy_file(&src, &dst, false).unwrap();
+    assert_eq!(report.allocation_discrepancy_count, 0);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let acc = Account::open(dst.clone()).unwrap();
+    let big = vope(&acc, "Big");
+    assert_eq!(big.budget, m(12345678), "123456.78 -> exactly 12345678");
+    assert_eq!(big.actual_amount, m(12345678));
+    assert_eq!(acc.get_portfolio().view_holdings(), m(12345678));
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&dst);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Schema versioning & the account file contract
 // ---------------------------------------------------------------------------
