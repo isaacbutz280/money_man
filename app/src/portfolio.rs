@@ -63,6 +63,30 @@ pub struct Portfolio {
     undo_stack: Vec<UndoEntry>,
 }
 
+/// Extracts the current note of a canonical transaction (used by Phase 4
+/// undo entries).
+fn current_note(tx: &transaction::Transaction) -> Option<String> {
+    match tx {
+        transaction::Transaction::Bank(b) => b.note.clone(),
+        transaction::Transaction::EnvelopeTransfer(t) => t.note.clone(),
+    }
+}
+
+/// The lifecycle state of a canonical transaction (Phase 4). A transaction
+/// is in exactly one of these states: it waits in the pending queue,
+/// carries envelope allocations, or sits in the ignore bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxState {
+
+    /// Waiting in `pending_transaction_ids`, unallocated.
+    Pending,
+    /// Carries one or more envelope allocations.
+    Assigned,
+    /// Referenced by the ignore bucket with an empty allocation map.
+    Ignored,
+}
+
 /// One undoable operation (Phase 3 feature; Phase 2b defines the type, serde
 /// and validation only — no operations push onto the stack yet).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,17 +98,32 @@ pub enum UndoEntry {
         transaction_id: String,
         envelope_id: String,
     },
-    /// Undo a Phase 3 assignment. `before_allocations` is always empty
-    /// (assignments only consume pending transactions, which start
-    /// unallocated); `after_allocations` records the state the undo must
-    /// restore. `performed_by` is `None` for anonymous assignments.
+    /// Undo a Phase 3+ assignment (initial assignment or reassignment).
+    /// `before_state`/`after_state` record the transaction's lifecycle state
+    /// around the operation; `None` means the entry predates Phase 4 and
+    /// cannot be undone (see `UndoError::UnsupportedEntry`).
+    /// `before_allocations`/`after_allocations` record the allocation state
+    /// around the operation. `performed_by` is `None` for anonymous
+    /// assignments.
     #[serde(rename = "assignment")]
     Assignment {
         transaction_id: String,
         performed_by: Option<String>,
         performed_at: String,
+        /// Missing on Phase 3 entries (hence `#[serde(default)]`).
+        #[serde(default)]
+        before_state: Option<TxState>,
+        /// Missing on Phase 3 entries (hence `#[serde(default)]`).
+        #[serde(default)]
+        after_state: Option<TxState>,
         before_allocations: BTreeMap<String, Money>,
         after_allocations: BTreeMap<String, Money>,
+        /// Note before the operation; missing on Phase 3 entries.
+        #[serde(default)]
+        before_note: Option<String>,
+        /// Note after the operation; missing on Phase 3 entries.
+        #[serde(default)]
+        after_note: Option<String>,
     },
     /// Undo a balance transfer between two envelopes.
     #[serde(rename = "transfer")]
@@ -239,6 +278,7 @@ impl Portfolio {
         user: Option<&str>,
         now_rfc3339: &str,
         note: Option<String>,
+        before_state: TxState,
     ) {
         let amount = match self.transactions.get(tx_id) {
             Some(tx) => tx.amount(),
@@ -246,6 +286,11 @@ impl Portfolio {
             None => return,
         };
 
+        let before_note = self
+            .transactions
+            .get(tx_id)
+            .map(current_note)
+            .unwrap_or(None);
         let mut after_allocations: BTreeMap<String, Money> = BTreeMap::new();
 
         if plan.ignore {
@@ -300,8 +345,20 @@ impl Portfolio {
             transaction_id: tx_id.to_string(),
             performed_by: user.map(str::to_string),
             performed_at: now_rfc3339.to_string(),
+            before_state: Some(before_state),
+            after_state: Some(if plan.ignore {
+                TxState::Ignored
+            } else {
+                TxState::Assigned
+            }),
             before_allocations: BTreeMap::new(),
             after_allocations,
+            before_note,
+            after_note: self
+                .transactions
+                .get(tx_id)
+                .map(current_note)
+                .unwrap_or(None),
         });
         if self.undo_stack.len() > 50 {
             self.undo_stack.remove(0);

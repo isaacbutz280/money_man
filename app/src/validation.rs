@@ -18,7 +18,11 @@
 //!    anything.
 
 use crate::{
-    money::Money, portfolio::IGNORE_BUCKET_NAME, transaction, vope::IGNORE_BUCKET_ID, Account,
+    money::Money,
+    portfolio::{IGNORE_BUCKET_NAME, TxState, UndoEntry},
+    transaction,
+    vope::IGNORE_BUCKET_ID,
+    Account,
 };
 use std::fmt;
 
@@ -499,6 +503,115 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                             alloc, alloc.amount
                         ),
                     );
+                }
+            }
+        }
+    }
+
+    // --- undo stack references & state consistency (Phase 4) ------------
+    // Entries that reference a transaction or envelope which no longer
+    // exists could never be undone; entries whose recorded state
+    // contradicts their allocations were written by a bug or by hand and
+    // must not be trusted either.
+    for entry in port.view_undo_stack() {
+        match entry {
+            UndoEntry::Assign { transaction_id, envelope_id } => {
+                if !canonical.contains_key(transaction_id) {
+                    report.push(
+                        Severity::Error,
+                        "undo_unknown_transaction",
+                        format!(
+                            "undo entry references transaction id {:?}, which is not in the canonical collection",
+                            transaction_id
+                        ),
+                    );
+                }
+                if !envelopes.contains_key(envelope_id) {
+                    report.push(
+                        Severity::Error,
+                        "undo_unknown_envelope",
+                        format!(
+                            "undo entry references envelope id {:?}, which does not exist",
+                            envelope_id
+                        ),
+                    );
+                }
+            }
+            UndoEntry::Assignment {
+                transaction_id,
+                before_state,
+                after_state,
+                before_allocations,
+                after_allocations,
+                ..
+            } => {
+                if !canonical.contains_key(transaction_id) {
+                    report.push(
+                        Severity::Error,
+                        "undo_unknown_transaction",
+                        format!(
+                            "undo entry references transaction id {:?}, which is not in the canonical collection",
+                            transaction_id
+                        ),
+                    );
+                }
+                for env_id in before_allocations.keys().chain(after_allocations.keys()) {
+                    if !envelopes.contains_key(env_id) {
+                        report.push(
+                            Severity::Error,
+                            "undo_unknown_envelope",
+                            format!(
+                                "undo entry for transaction {:?} has an allocation for envelope id {:?}, which does not exist",
+                                transaction_id, env_id
+                            ),
+                        );
+                    }
+                }
+                // State/allocations consistency, only for entries that
+                // record states (Phase 3 entries predate them and carry
+                // `None`).
+                for (side, state, allocs) in [
+                    ("before", before_state, before_allocations),
+                    ("after", after_state, after_allocations),
+                ] {
+                    if matches!(state, Some(TxState::Assigned)) && allocs.is_empty() {
+                        report.push(
+                            Severity::Error,
+                            "undo_assigned_without_allocations",
+                            format!(
+                                "undo entry for transaction {:?} is marked {}-state assigned but carries no allocations",
+                                transaction_id, side
+                            ),
+                        );
+                    }
+                    if matches!(state, Some(TxState::Pending) | Some(TxState::Ignored))
+                        && !allocs.is_empty()
+                    {
+                        report.push(
+                            Severity::Error,
+                            "undo_state_with_allocations",
+                            format!(
+                                "undo entry for transaction {:?} is marked {}-state pending/ignored but carries {} allocation(s)",
+                                transaction_id, side, allocs.len()
+                            ),
+                        );
+                    }
+                }
+            }
+            // Transfer entries carry no transaction reference; their
+            // envelope references are checked below.
+            UndoEntry::Transfer { from_envelope_id, to_envelope_id, .. } => {
+                for env_id in [from_envelope_id, to_envelope_id] {
+                    if !envelopes.contains_key(env_id) {
+                        report.push(
+                            Severity::Error,
+                            "undo_unknown_envelope",
+                            format!(
+                                "undo entry references envelope id {:?}, which does not exist",
+                                env_id
+                            ),
+                        );
+                    }
                 }
             }
         }

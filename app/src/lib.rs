@@ -430,6 +430,36 @@ impl Account {
     }
 
     /// Canonical transaction record by fingerprint id, if present.
+    /// The lifecycle state of a canonical transaction (Phase 4), derived
+    /// from the pending queue, the ignore bucket and its allocations.
+    /// `None` if the id is unknown or the transaction is in no state
+    /// (malformed; validation flags it).
+    pub fn tx_state(&self, id: &str) -> Option<portfolio::TxState> {
+        if self
+            .port
+            .view_pending_transaction_ids()
+            .iter()
+            .any(|p| p == id)
+        {
+            return Some(portfolio::TxState::Pending);
+        }
+        if self
+            .port
+            .view_ignore()
+            .transaction_ids
+            .iter()
+            .any(|t| t == id)
+        {
+            return Some(portfolio::TxState::Ignored);
+        }
+        match self.port.view_transactions().get(id) {
+            Some(transaction::Transaction::Bank(b)) if !b.allocations.is_empty() => {
+                Some(portfolio::TxState::Assigned)
+            }
+            _ => None,
+        }
+    }
+
     pub fn get_transaction(&self, id: &str) -> Option<&transaction::Transaction> {
         self.port.view_transactions().get(id)
     }
@@ -515,7 +545,7 @@ impl Account {
         let allocations = plan.shares.clone();
         let ignored = plan.ignore;
         self.port
-            .apply_assignment(tx_id, &plan, user, &now.to_rfc3339(), note);
+            .apply_assignment(tx_id, &plan, user, &now.to_rfc3339(), note, portfolio::TxState::Pending);
         Ok(AssignOutcome {
             transaction_id: tx_id.to_string(),
             allocations,
