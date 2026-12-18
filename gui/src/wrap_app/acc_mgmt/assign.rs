@@ -1,6 +1,6 @@
 use std::collections;
 
-use app::{misc, transaction};
+use app::{portfolio, transaction};
 use eframe::{egui, epaint};
 use native_dialog::FileDialog;
 
@@ -31,7 +31,7 @@ impl Assign {
         &mut self,
         ctx: &egui::Context,
         _frame: &mut eframe::Frame,
-        acc: &mut app::Account,
+        _acc: &mut app::Account,
     ) {
         egui::TopBottomPanel::top("assign").show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -50,11 +50,12 @@ impl Assign {
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new("Ignore")).clicked() {
                     // Deselect all
-                    for (b, f) in self.vope_list.values_mut() {
+                    for (b, _f) in self.vope_list.values_mut() {
                         *b = false;
                     }
-                    // Then we set ignore to true
-                    self.vope_list.insert("Ignore".to_string(), (true, 0.0));
+                    // Then we set ignore to true using canonical name
+                    self.vope_list
+                        .insert(portfolio::IGNORE_BUCKET_NAME.to_string(), (true, 0.0));
                 }
                 ui.separator();
 
@@ -91,7 +92,6 @@ impl Assign {
                                 if v.0 == true {
                                     if self.even_weight {
                                         Some((k.as_str(), 1.0))
-
                                     } else {
                                         Some((k.as_str(), v.1))
                                     }
@@ -102,12 +102,19 @@ impl Assign {
                             .collect();
 
                         // Send for processing
-                        match acc.get_portfolio_mut().assign_transaction(&t, transaction, self.even_weight) {
+                        match acc.get_portfolio_mut().assign_transaction(
+                            &t,
+                            transaction,
+                            self.even_weight,
+                        ) {
                             Ok(_) => {
                                 // and get the next one
                                 self.act_t = self.cator.pop();
-                                acc.save();
-                            },
+                                // Save to the account's stored path
+                                if let Err(e) = acc.save() {
+                                    log::error!("Failed to save account: {}", e);
+                                }
+                            }
                             Err(e) => println!("AHHHHHHHHHH: {}", e),
                         }
                     }
@@ -163,7 +170,7 @@ impl Assign {
                 ui.separator();
 
                 ui.label(match &self.act_t {
-                    Some(t) => t.charge.to_string(),
+                    Some(t) => t.amount.to_string(),
                     None => "".to_string(),
                 });
                 ui.separator();
@@ -194,7 +201,8 @@ impl Assign {
                     {
                         *b = !*b;
                         // Turn off ignore any time we click
-                        self.vope_list.insert("Ignore".to_string(), (false, 0.0));
+                        self.vope_list
+                            .insert(portfolio::IGNORE_BUCKET_NAME.to_string(), (false, 0.0));
                     }
                 }
             });
@@ -216,7 +224,8 @@ impl super::AccDisp for Assign {
         // If any new vopes, add them in
         for v in acc.get_portfolio().view_vopes() {
             if !self.vope_list.contains_key(&v.name) {
-               self.vope_list.insert(v.name.clone(), (false, v.budget.as_f32()));
+                self.vope_list
+                    .insert(v.name.clone(), (false, v.budget.as_f32()));
             }
         }
 

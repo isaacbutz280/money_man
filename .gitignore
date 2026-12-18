@@ -5,3 +5,7 @@
 *.lock
 .aider*
 .env
+
+# User financial data — never commit the live account file or any copy of it.
+# (Sanitized test fixtures live under app/tests/fixtures/ and use different names.)
+acc.json

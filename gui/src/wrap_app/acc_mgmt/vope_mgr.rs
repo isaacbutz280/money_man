@@ -1,11 +1,11 @@
 // Library imports
 use eframe::egui;
-// Local Library imports
-use app::dollar;
-// Local imports
-use crate::features::vope_hist;
 
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+/// DORMANT (briefing B5): the update body is commented out, so these fields
+/// are written but never read yet. Kept for the Phase 4 GUI rework;
+/// `allow(dead_code)` keeps release builds (`deny(warnings)`) clean.
+#[allow(dead_code)]
 pub struct VopeMgr {
     selected: String,
 
@@ -54,7 +54,12 @@ impl super::AccDisp for VopeMgr {
         "Vope Mgr".to_string()
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame, acc: &mut Box<app::Account>) {
+    fn update(
+        &mut self,
+        _ctx: &egui::Context,
+        _frame: &mut eframe::Frame,
+        _acc: &mut Box<app::Account>,
+    ) {
         // let Self {
         //     selected,
         //     add_open,
@@ -263,5 +268,4 @@ impl super::AccDisp for VopeMgr {
         //     });
         // });
     }
-    
 }

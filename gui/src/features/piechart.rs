@@ -1,4 +1,4 @@
-use eframe::egui::{Response, Ui, Widget};
+use eframe::egui::{Response, Ui, Vec2b, Widget};
 use egui_plot;
 
 pub struct PieChart {
@@ -21,8 +21,9 @@ impl Widget for PieChart {
             .center_x_axis(true)
             .center_y_axis(true)
             .data_aspect(1.0)
-            .auto_bounds_x()
-            .auto_bounds_y();
+            // egui_plot 0.28.1 does not re-export Vec2b at its crate root;
+            // use the eframe::egui re-export instead.
+            .auto_bounds(Vec2b::TRUE);
 
         plot.show(ui, |plot_ui| {
             for pg in self.wedges {
@@ -34,10 +35,10 @@ impl Widget for PieChart {
 }
 
 impl PieChart {
-    pub fn new(data: &[(&str, f64)]) -> Self {        
+    pub fn new(data: &[(&str, f64)]) -> Self {
         let fidelity = 100;
 
-        let sum = data.iter().fold(0.0, |acc, x| (acc + x.1));
+        let sum = data.iter().fold(0.0, |acc, x| acc + x.1);
         let mut start_angle;
         let mut end_angle = 0.0;
 
@@ -75,8 +76,9 @@ impl PieChart {
                 .map(|pp| egui_plot::PlotPoint::new(round(pp.x, 7), round(pp.y, 7)))
                 .collect();
 
-
-            wedges.push(egui_plot::Polygon::new(egui_plot::PlotPoints::Owned(pp_vec)).name(d.0.to_string()))
+            wedges.push(
+                egui_plot::Polygon::new(egui_plot::PlotPoints::Owned(pp_vec)).name(d.0.to_string()),
+            )
         }
 
         Self { wedges }
@@ -86,5 +88,4 @@ impl PieChart {
 pub fn round(num: f64, decimals: u32) -> f64 {
     let precison = 10i32.pow(decimals) as f64;
     (num * precison).round() / precison
-
 }

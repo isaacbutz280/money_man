@@ -1,16 +1,69 @@
-use crate::{dollar, transaction, vope};
-use serde;
-use std::{error, io::ErrorKind};
+//! Portfolio: envelopes ("Vopes"), the Ignore bucket, and the canonical
+//! transaction collection (schema v2).
+//!
+//! Structural changes from v1 (Phase 2):
+//!
+//! * **Canonical transactions.** Transactions live once in `transactions` and
+//!   are referenced by id from envelopes. A split across N envelopes is one
+//!   canonical record + N allocations; nothing is cloned into envelopes.
+//! * **Derived totals.** `budgeted` and `holdings` are no longer cached
+//!   fields; [`Portfolio::view_budgeted`] / [`Portfolio::view_holdings`]
+//!   compute them on demand, so they can never drift from the envelopes.
+//! * **Exact money.** All amounts are [`crate::money::Money`] (integer minor
+//!   units). Assignment uses integer largest-remainder splitting, so splits
+//!   always sum exactly to the original amount (the old float residual is
+//!   gone; briefing B12 is fixed for new operations).
+//! * **Ignore bucket** is a dedicated slot ([`vope::Vope::ignore_bucket`])
+//!   with reserved id [`vope::IGNORE_BUCKET_ID`], never an ordinary envelope.
+//!
+//! Compatibility adapter (documented, per Phase 2 scope): `transfer_holdings`
+//! still moves `actual_amount` between envelopes only. It does **not** create
+//! canonical transaction records (Phase 2 forbids inventing transfer history),
+//! and budgets are unaffected. Because balances are persisted as-is, a
+//! transfer makes the envelope's persisted actual differ from the sum of its
+//! allocations; [`crate::validation::validate_balances`] reports this as a
+//! diagnostic, never as an error and never auto-repairing it.
 
-/**
- * A portfolio is a collection of Vopes
- */
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+use crate::{money::Money, transaction, vope};
+use serde::{Deserialize, Serialize};
+use std::{
+    error,
+    io::ErrorKind,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// A portfolio is a collection of Vopes plus the canonical transaction
+/// collection and the special Ignore bucket.
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Portfolio {
-    envelopes: Vec<vope::Vope>, // Our vopes
-    ignored: vope::Vope,
-    budgeted: dollar::Dollar, // Amount of paycheck budgeted
-    holdings: dollar::Dollar, // Total money in account
+    /// Ordinary envelopes (never includes the Ignore bucket).
+    envelopes: Vec<vope::Vope>,
+    /// The special Ignore bucket (id [`vope::IGNORE_BUCKET_ID`]).
+    ignore: vope::Vope,
+    /// Canonical transaction records. Every transaction assigned anywhere in
+    /// the account lives here exactly once; envelopes reference these by id.
+    transactions: Vec<transaction::Transaction>,
+}
+
+/// Canonical name for the ignore bucket. Legacy files may contain "Ignore",
+/// "Ignored" or "ignore"; all are normalized to this name (with the reserved
+/// id [`vope::IGNORE_BUCKET_ID`]) during migration. Routing decisions accept
+/// any of the spellings case-insensitively.
+pub const IGNORE_BUCKET_NAME: &str = vope::IGNORE_BUCKET_NAME;
+
+/// Runtime id generator: `<prefix>:v2:<unix-nanos>-<counter>`. Uniqueness
+/// comes from the monotonic counter plus the timestamp; these ids are not
+/// content-derived (migration ids are `legacy:v1:<hash>` and stable).
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_runtime_id(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}:v2:{}-{}", prefix, nanos, counter)
 }
 
 impl Portfolio {
@@ -18,44 +71,79 @@ impl Portfolio {
     pub(crate) fn new() -> Portfolio {
         Self {
             envelopes: vec![],
-            ignored: vope::Vope::new("Ignored".to_owned(), dollar::Dollar::default()),
-            budgeted: dollar::Dollar::default(),
-            holdings: dollar::Dollar::default(),
+            ignore: vope::Vope::ignore_bucket(),
+            transactions: vec![],
         }
     }
 
+    /// Assembles a portfolio from already-built parts. Crate-internal: used
+    /// by the migration engine ([`crate::migration`]) and tests.
+    pub(crate) fn assemble(
+        envelopes: Vec<vope::Vope>,
+        ignore: vope::Vope,
+        transactions: Vec<transaction::Transaction>,
+    ) -> Portfolio {
+        Self {
+            envelopes,
+            ignore,
+            transactions,
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Getters
+    // ------------------------------------------------------------------
+
     pub fn view_vopes(&self) -> &Vec<vope::Vope> {
         &self.envelopes
     }
 
-    pub fn view_holdings(&self) -> dollar::Dollar {
-        self.holdings
+    /// The special Ignore bucket (not an ordinary envelope).
+    pub fn view_ignore(&self) -> &vope::Vope {
+        &self.ignore
     }
 
-    pub fn view_budgeted(&self) -> dollar::Dollar {
-        self.budgeted
+    /// The canonical transaction collection (read-only).
+    pub fn view_transactions(&self) -> &[transaction::Transaction] {
+        &self.transactions
     }
 
-    /// Adds a new vope to the Portfolio
+    /// Sum of envelope budgets. Derived on demand (v1 cached it; a cached
+    /// value can drift, a derived one cannot).
+    pub fn view_budgeted(&self) -> Money {
+        self.envelopes
+            .iter()
+            .fold(Money::ZERO, |acc, v| acc + v.budget)
+    }
+
+    /// Sum of envelope actual balances. Derived on demand; excludes the
+    /// Ignore bucket (matching v1 `calc_holdings` semantics).
+    pub fn view_holdings(&self) -> Money {
+        self.envelopes
+            .iter()
+            .fold(Money::ZERO, |acc, v| acc + v.actual_amount)
+    }
+
+    // ------------------------------------------------------------------
+    // Mutations
+    // ------------------------------------------------------------------
+
+    /// Adds a new vope to the Portfolio.
     ///
     /// Returns `Ok(())` on success.
     ///
-    /// Returns `Err(InvalidInput)` if the vope name is a duplicate
-    pub fn add_vope(
-        &mut self,
-        name: &str,
-        budget: dollar::Dollar,
-    ) -> Result<(), Box<dyn error::Error>> {
-        if self.contains(&name) {
-            // Duplicate name
+    /// Returns `Err(InvalidInput)` if the vope name is a duplicate — this
+    /// includes the ignore-bucket spellings ("Ignore"/"Ignored", case
+    /// insensitive), which [`Self::contains`] treats as existing.
+    pub fn add_vope(&mut self, name: &str, budget: Money) -> Result<(), Box<dyn error::Error>> {
+        if self.contains(name) {
+            // Duplicate name (or reserved ignore spelling)
             Err(Box::new(std::io::Error::from(ErrorKind::InvalidInput)))
         } else {
-            // Allowed
+            // Allowed. Budgeted total is derived, so there is no cache to bump.
+            let id = next_runtime_id("vope");
             self.envelopes
-                .push(vope::Vope::new(name.to_string(), budget));
-            self.budgeted += budget;
-
+                .push(vope::Vope::new(id, name.to_string(), budget));
             Ok(())
         }
     }
@@ -64,14 +152,17 @@ impl Portfolio {
     ///
     /// Returns `Ok(())` on success.
     ///
-    /// Returns `Err(InvalidInput)` if the vope name is a duplicate
-    /// Returns `Err(InvalidData)` if the vope balance is not $0
+    /// Returns `Err(InvalidInput)` if no such vope exists.
+    /// Returns `Err(InvalidData)` if the vope balance is not $0.
+    ///
+    /// KNOWN-BUG (briefing B4): `get_vope_pos` is still `todo!()`, so this
+    /// panics today. Phase 4.
     pub fn remove_vope(&mut self, name: &str) -> Result<(), Box<dyn error::Error>> {
         let pos = self.get_vope_pos(name);
         match pos {
             Some(ind) => {
-                // Unwrap and remove are okay - we just checked for existance
-                if self.envelopes.get(ind).unwrap().actual_amount == dollar::Dollar::from(0.0) {
+                // Unwrap and remove are okay - we just checked for existence
+                if self.envelopes.get(ind).unwrap().actual_amount.is_zero() {
                     self.envelopes.remove(ind);
                     Ok(())
                 } else {
@@ -82,138 +173,189 @@ impl Portfolio {
         }
     }
 
+    /// Moves `amount` from one envelope's persisted actual balance to another's.
+    ///
+    /// Compatibility adapter (Phase 2 scope): transfers adjust balances only.
+    /// They deliberately create **no** canonical transaction record and touch
+    /// no budgets (v1 semantics, preserved). Holdings are derived, so they
+    /// stay consistent automatically.
     pub fn transfer_holdings(
         &mut self,
         from_name: &str,
         dest_name: &str,
-        amount: dollar::Dollar,
+        amount: Money,
     ) -> Result<(), Box<dyn error::Error>> {
-        let from_vope = self
+        // Phase 1 fix (briefing B11): validate BOTH names BEFORE moving any
+        // money. Previously the source was debited first and the destination
+        // looked up afterwards, so a bad destination silently destroyed the
+        // amount from the source vope.
+        let from_exists = self
             .envelopes
-            .iter_mut()
-            .find(|v| v.name.eq_ignore_ascii_case(from_name));
-
-        if let Some(from) = from_vope {
-            from.actual_amount -= amount;
-        } else {
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(from_name));
+        if !from_exists {
             return Err(Box::new(std::io::Error::from(ErrorKind::InvalidData)));
         }
 
-        let dest_vope = self
+        let dest_exists = self
             .envelopes
-            .iter_mut()
-            .find(|v| v.name.eq_ignore_ascii_case(dest_name));
-        if let Some(dest) = dest_vope {
-            dest.actual_amount += amount;
-        } else {
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(dest_name));
+        if !dest_exists {
             return Err(Box::new(std::io::Error::from(ErrorKind::InvalidData)));
         }
 
+        // Both vopes exist: move the money. Only `actual_amount` is touched
+        // (Vopes semantics: budgets are unaffected by transfers). No
+        // transaction record is created — transfers are balance adjustments,
+        // and Phase 2 forbids inventing historical transfer records.
+        let from = self
+            .envelopes
+            .iter_mut()
+            .find(|v| v.name.eq_ignore_ascii_case(from_name))
+            .unwrap(); // safe: existence checked above
+        from.actual_amount -= amount;
+
+        let dest = self
+            .envelopes
+            .iter_mut()
+            .find(|v| v.name.eq_ignore_ascii_case(dest_name))
+            .unwrap(); // safe: existence checked above
+        dest.actual_amount += amount;
+
+        // Holdings are derived in v2; nothing to recalculate.
         Ok(())
     }
 
     /// Given a set of Transactions, returns a list removing all duplicates
+    /// (within the input and against the canonical collection, which already
+    /// includes transactions routed to the Ignore bucket).
     pub fn clean_transaction_list(&self, list: &mut Vec<transaction::Transaction>) {
-        // Remove any dupicates in the input
+        // Remove any duplicates in the input
         list.sort();
         list.dedup();
 
-        // Remove any duplicates from the list
-        for v in self.envelopes.iter() {
-            list.retain(|t| v.transactions.contains(&t) == false);
-        }
-
-        // Remove any ignored duplicates
-        list.retain(|t| self.ignored.transactions.contains(&t) == false);
+        // Remove anything already catalogued (envelopes and ignore bucket
+        // both reference the same canonical records).
+        list.retain(|t| !self.transactions.contains(t));
     }
 
-    /// Given a transaction, and a list of names/weights, distributes the
+    /// Distributes `trans` across the named envelopes (and/or the Ignore
+    /// bucket) using exact integer largest-remainder splitting.
+    ///
+    /// * All names are validated (case-insensitively, including ignore-bucket
+    ///   spellings) before any mutation.
+    /// * `even_weight` splits evenly. Otherwise `names[i].1` is a float
+    ///   weight (UI-only, transient — not stored money), converted to integer
+    ///   thousandths and clamped at zero. If the weights sum to zero, the
+    ///   split falls back to even (v1 produced NaN deposits in this case).
+    /// * The canonical record is created once (id assigned) or reused by
+    ///   content identity if an equal record already exists. Each target gets
+    ///   one allocation; allocations always sum exactly to the amount.
     pub fn assign_transaction(
         &mut self,
         names: &[(&str, f32)],
         trans: &transaction::Transaction,
         even_weight: bool,
     ) -> Result<(), Box<dyn error::Error>> {
-        let mut total_weight = 0.0;
+        if names.is_empty() {
+            return Err(Box::new(std::io::Error::from(ErrorKind::InvalidInput)));
+        }
 
-        // Before we start - verify all names, and sum the total weight
-        for (n, w) in names {
-            if self.contains(n) {
-                total_weight += w;
-            } else {
+        // Validate all names BEFORE mutating anything.
+        for (n, _w) in names {
+            if !self.contains(n) {
                 return Err(Box::new(std::io::Error::from(ErrorKind::InvalidData)));
             }
         }
 
-        if even_weight {
-            // Get percentage
-            let weight = 1.0 / (names.len() as f32);
-            let deposit = trans.charge * weight;
-            let delta = deposit * (names.len() as f32) - trans.charge;
-
-            // For now - if I have a rounding error, log it
-            log::debug!("Delta missing! {}", delta);
-
-            for (n, _w) in names {
-                let v = if n.eq_ignore_ascii_case("ignore") {
-                    &mut self.ignored
-                } else {
-                    //This unwrap should be safe, checked above
-                    self.envelopes
-                        .iter_mut()
-                        .find(|v| v.name.eq_ignore_ascii_case(n))
-                        .unwrap()
-                };
-
-                v.actual_amount += deposit;
-                v.transactions.push(trans.clone());
-            }
+        // Integer weights: thousandths, clamped at zero.
+        let mut weights: Vec<i128> = if even_weight {
+            names.iter().map(|_| 1).collect()
         } else {
-            let mut sum = dollar::Dollar::default();
-
-            for (name, w) in names {
-                // Get individuals weight
-                let weight = w / total_weight;
-                let deposit = trans.charge * weight;
-                sum += deposit;
-
-                // Can unwrap cause I checked above
-                let v = if name.eq_ignore_ascii_case("ignore") {
-                    &mut self.ignored
-                } else {
-                    self.envelopes
-                        .iter_mut()
-                        .find(|x| &x.name.as_str() == name)
-                        .unwrap()
-                };
-
-                v.actual_amount += deposit;
-                v.transactions.push(trans.clone());
-            }
-
-            let delta = sum - trans.charge;
-
-            // For now - if I have a rounding error, log it
-            log::debug!("Delta missing! {}", delta);
+            names
+                .iter()
+                .map(|(_n, w)| {
+                    let scaled = (*w as f64 * 1000.0).round();
+                    if scaled.is_nan() {
+                        0
+                    } else {
+                        scaled as i128
+                    }
+                })
+                .map(|w| w.max(0))
+                .collect()
+        };
+        if weights.iter().sum::<i128>() == 0 {
+            // Degenerate weights (e.g. the GUI's Ignore button alone): even
+            // split. v1 divided by a zero total here and produced NaN.
+            weights = names.iter().map(|_| 1).collect();
         }
 
-        // For now, ignore the float part, just assume equal sharing. Hey dummy!
+        let shares = split_amount_minor(trans.amount.minor_units(), &weights);
 
-        self.calc_holdings();
+        // Catalogue the canonical record (create or reuse by content).
+        let canonical_id = match self.transactions.iter().position(|t| t == trans) {
+            Some(pos) => self.transactions[pos].id.clone(),
+            None => {
+                let id = next_runtime_id("tx");
+                let mut record = trans.clone();
+                record.id = id.clone();
+                self.transactions.push(record);
+                id
+            }
+        };
+
+        // Apply allocations. Overflow here is physically impossible (it would
+        // require a balance within one share of i64::MAX minor units, i.e.
+        // ~$9.2 quadrillion); plain operators are used deliberately.
+        for ((name, _w), share) in names.iter().zip(shares.iter()) {
+            let amount = Money::from_minor_units(*share);
+            if self.is_ignore_name(name) {
+                self.ignore.push_allocation(canonical_id.clone(), amount);
+                self.ignore.actual_amount += amount;
+            } else {
+                let v = self
+                    .envelopes
+                    .iter_mut()
+                    .find(|v| v.name.eq_ignore_ascii_case(name))
+                    .unwrap(); // safe: validated above
+                v.push_allocation(canonical_id.clone(), amount);
+                v.actual_amount += amount;
+            }
+        }
+
         Ok(())
     }
 
-    ///
-    ///
+    /// History of an envelope, in reference order, resolved from the canonical
+    /// collection. Exact, case-sensitive name match (v1 semantics); returns an
+    /// error for unknown names or dangling references.
     pub fn get_vope_history(
         &self,
         name: &str,
     ) -> Result<Vec<transaction::Transaction>, Box<dyn error::Error>> {
-        let op = self.envelopes.iter().find(|v| v.name == name);
-        match op {
-            Some(v) => Ok(v.transactions.clone()),
-            None => Err(Box::new(std::io::Error::from(ErrorKind::InvalidInput))),
+        let v = self
+            .envelopes
+            .iter()
+            .find(|v| v.name == name)
+            .ok_or_else(|| Box::new(std::io::Error::from(ErrorKind::InvalidInput)))?;
+
+        let mut out = Vec::with_capacity(v.transaction_ids.len());
+        for id in &v.transaction_ids {
+            let t = self
+                .transactions
+                .iter()
+                .find(|t| &t.id == id)
+                .ok_or_else(|| {
+                    Box::new(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("dangling transaction reference {:?} in vope {:?}", id, name),
+                    ))
+                })?;
+            out.push(t.clone());
         }
+        Ok(out)
     }
 
     pub fn sort_vope(&mut self) {
@@ -224,223 +366,106 @@ impl Portfolio {
         todo!()
     }
 
-    // Helper functions
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
 
     /*
      * Checks for if the vope exists
      */
     fn contains(&self, name: &str) -> bool {
-        name.eq_ignore_ascii_case(&self.ignored.name)
+        self.is_ignore_name(name)
             || self
                 .envelopes
                 .iter()
                 .any(|v| v.name.eq_ignore_ascii_case(name))
     }
 
-    // fn get_vope(&self, name: &str) -> Option<vope::Vope> {
-    //     let pos = self
-    //         .envelopes
-    //         .iter()
-    //         .position(|v| v.name.eq_ignore_ascii_case(name));
+    /// Routing predicate: matches the Ignore bucket's actual name or the
+    /// canonical constant, case-insensitively (legacy spellings included).
+    fn is_ignore_name(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.ignore.name)
+            || name.eq_ignore_ascii_case(IGNORE_BUCKET_NAME)
+            // Legacy default spelling from the pre-v2 `Portfolio::new`.
+            || name.eq_ignore_ascii_case("Ignored")
+    }
 
-    //     self.envelopes.into_iter().find(|x| x.name == name)
-    // }
-
-    fn get_vope_pos(&self, name: &str) -> Option<usize> {
+    fn get_vope_pos(&self, _name: &str) -> Option<usize> {
+        // KNOWN-BUG (briefing B4): still todo!(); remove_vope panics. Phase 4.
         todo!()
     }
-
-    pub(crate) fn calc_holdings(&mut self) {
-        self.holdings = dollar::Dollar::default();
-        self.budgeted = dollar::Dollar::default();
-
-        for v in self.envelopes.iter_mut() {
-            self.holdings += v.actual_amount;
-            self.budgeted += v.budget;
-        }
-    }
 }
 
-impl ToString for Portfolio {
-    fn to_string(&self) -> String {
-        let mut s = String::new();
+/// Exact largest-remainder split of `amount_minor` across integer `weights`.
+///
+/// Uses floor division so negative amounts behave symmetrically, then hands
+/// the leftover minor units to the largest remainders (ties: earliest index).
+/// The result always sums exactly to `amount_minor`. `weights` must not be
+/// empty and must not sum to zero (callers guarantee this).
+fn split_amount_minor(amount_minor: i64, weights: &[i128]) -> Vec<i64> {
+    let total: i128 = weights.iter().sum();
+    debug_assert!(total > 0);
+    let amount = amount_minor as i128;
 
-        s.push_str(&format!(
-            "Budgeted: {}\n\
-                                    Holdings: {}\n",
-            self.budgeted, self.holdings
-        ));
+    let mut shares: Vec<i128> = Vec::with_capacity(weights.len());
+    let mut rems: Vec<i128> = Vec::with_capacity(weights.len());
+    for w in weights {
+        let prod = amount * w; // i128: safe for any i64 amount and sane weights
+        shares.push(prod.div_euclid(total));
+        rems.push(prod.rem_euclid(total));
+    }
+
+    let distributed: i128 = shares.iter().sum();
+    let mut deficit = amount - distributed; // in [0, weights.len())
+
+    let mut order: Vec<usize> = (0..rems.len()).collect();
+    order.sort_by(|&a, &b| rems[b].cmp(&rems[a]).then(a.cmp(&b)));
+    for &i in &order {
+        if deficit == 0 {
+            break;
+        }
+        shares[i] += 1;
+        deficit -= 1;
+    }
+
+    shares.into_iter().map(|s| s as i64).collect()
+}
+
+impl std::fmt::Display for Portfolio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "Budgeted: {}\nHoldings: {}\n",
+            self.view_budgeted(),
+            self.view_holdings()
+        )?;
 
         for v in &self.envelopes {
-            let temp = format!("  {} | {} | {}\n", v.name, v.actual_amount, v.budget);
-            s.push_str(&temp);
+            writeln!(f, "  {} | {} | {}\n", v.name, v.actual_amount, v.budget)?;
         }
 
-        s
+        Ok(())
     }
 }
 
-// fn re_calc(&mut self) {
-//     let mut budgeted = misc::Dollar::from(0.0);
-//     let mut holdings = misc::Dollar::from(0.0);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-//     for v in self.accounts.iter() {
-//         budgeted += v.budget;
-//         holdings += v.actual_amount;
-//     }
-
-//     self.budgeted = budgeted;
-//     self.holdings = holdings;
-// }
-
-// /// Given a path to a [properly formatted csv file](https://github.com/isaacbutz280/money_man#readme),
-// /// parses the file to get all uncatorgorized transactions.
-// ///
-// fn get_uncatorgorized(&self, path: &Path) -> Vec<misc::Transaction> {
-//     // Get transactions from file
-//     let mut tr = match self.get_trans(path) {
-//         Ok(t) => t,
-//         Err(e) => vec![],
-//     };
-
-//     tr.into_iter()
-//         .filter(|uncat_t| !self.port.transaction_exists(&uncat_t))
-//         .collect()
-// }
-
-// // Given name of Vope, transaction, updates the appropraite vope
-// fn update_vope(
-//     &mut self,
-//     name: &str,
-//     transaction: &misc::Transaction,
-// ) -> Result<(), Box<dyn Error>> {
-//     self.port.update(name, transaction)?;
-
-//     self.save()
-// }
-
-// /**
-//  * Returns a list of Envelope history
-//  */
-// pub fn get_vope_history(&self, name: &str) -> Vec<misc::Transaction> {
-//     let mut hist = vec![];
-
-//     for v in self.port.accounts.iter() {
-//         if name == v.name {
-//             hist = v.transactions.clone();
-//         }
-//     }
-
-//     hist
-// }
-
-// /**
-//  * Account::add_vope() creates a new Vope for this account and adds it to the Account
-//  *
-//  * Returns io::Error::InavalidData if account already exists
-//  */
-// pub fn add_vope(&mut self, name: &str, budget: misc::Dollar) -> Result<(), Box<dyn Error>> {
-//     // Attempt to add vope
-//     self.port.add(name, budget)?;
-
-//     // Attempt to save
-//     self.save()
-// }
-
-// /**
-//  * Account::rm_vope() will delete the requested vope. All remaining balance will go into the
-//  * dafualt account.
-//  *
-//  * Will return an error if account does not exist, or if account is the default
-//  * (note, to delete the current default account, first change default account)
-//  */
-// pub fn rm_vope(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
-//     self.port.remove(name)?;
-
-//     self.save()
-// }
-
-// pub fn transfer(
-//     &mut self,
-//     from: &str,
-//     to: &str,
-//     amount: misc::Dollar,
-// ) -> Result<(), Box<dyn Error>> {
-//     // Complete transfer
-//     self.port.transfer(from, to, amount)?;
-
-//     // Save account information
-//     self.save()
-// }
-
-// // Helpers
-
-// // Adds all the transactions in - for now, we are parsing the CSV's
-// fn get_trans(&self, path: &Path) -> Result<Vec<misc::Transaction>, Box<dyn Error>> {
-//     let mut trans = vec![];
-
-//     let mut rdr = csv::Reader::from_path(path)?;
-
-//     // For line in csv...
-//     for result in rdr.records() {
-//         // Get the record
-//         let record = result?;
-
-//         // csv should be of form:
-//         // date(mm/dd/yyyy), description, amount
-//         let date = record[0].to_owned();
-//         let desc = record[1].to_owned();
-
-//         let amount = match money_to_float(&record[2]) {
-//             Ok(okay) => okay,
-//             Err(_) => 0.0,
-//         };
-
-//         trans.push(misc::Transaction::new(
-//             chrono::NaiveDate::parse_from_str(&date, "%m/%d/%Y").unwrap(),
-//             desc,
-//             misc::Dollar::from(amount),
-//         ));
-//     }
-
-//     Ok(trans)
-// }
-
-// fn cash_paycheck(&mut self, amount: dollar::Dollar) -> Result<(), Box<dyn error::Error>> {
-//     // Keep a running total of how much we add to even it out in the end
-//     let mut sum_added = dollar::Dollar::from(0.0);
-
-//     // A salary is divided by each
-//     for v in self.envelopes.iter_mut() {
-//         if v.name == self.default.0 {
-//             // Ignore default - handle later
-//         } else {
-//             let percent_of_budget = v.budget / self.budgeted;
-//             let dollar_amount = amount * percent_of_budget;
-//             v.actual_amount += dollar_amount;
-//             sum_added += dollar_amount;
-
-//             // println!("name: {} | percent: {} | dollar_amount: {}", v.name, percent_of_budget, dollar_amount)
-//         }
-//     }
-
-//     // Update default
-//     let op_default = self
-//         .accounts
-//         .iter_mut()
-//         .find(|v| v.name.eq_ignore_ascii_case(&self.default.0))
-//         .unwrap();
-
-//     let default_percent = op_default.budget / self.budgeted;
-//     // Make sure to incorperate the diff
-//     let default_added = amount * default_percent;
-//     sum_added += default_added;
-
-//     op_default.actual_amount += default_added + (amount - sum_added);
-
-//     // println!("Total amount added: {} | default percent {}", sum_added, default_percent);
-
-//     self.calc_holdings();
-
-//     Ok(())
-// }
+    #[test]
+    fn largest_remainder_sums_exactly() {
+        // Positive amount, even split: leftover goes to the first envelope.
+        assert_eq!(split_amount_minor(1000, &[1, 1, 1]), vec![334, 333, 333]);
+        // Negative amount, even split.
+        assert_eq!(
+            split_amount_minor(-1001, &[1, 1, 1]),
+            vec![-333, -334, -334]
+        );
+        // Weighted, exact.
+        assert_eq!(split_amount_minor(-3000, &[2, 1]), vec![-2000, -1000]);
+        // Weighted with remainder.
+        assert_eq!(split_amount_minor(100, &[1, 1]), vec![50, 50]);
+        // Zero amount.
+        assert_eq!(split_amount_minor(0, &[3, 1]), vec![0, 0]);
+    }
+}

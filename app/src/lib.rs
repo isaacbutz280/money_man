@@ -4,27 +4,127 @@ use log;
 use serde;
 use serde_json;
 use std::{
-    error, fs,
-    path::{self, PathBuf},
+    error, fmt, fs,
+    io::Write,
+    path::{self},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 // Define and re-export crate modules
-pub mod dollar;
-pub mod misc;
+pub mod legacy;
+pub mod migration;
+pub mod money;
 pub mod portfolio;
-pub mod tests;
 pub mod transaction;
+pub mod validation;
 pub mod vope;
+
+/// Current on-disk schema version.
+///
+/// Legacy (v1) files carry **no** `schema_version` key at all; their absence
+/// is what identifies them as legacy. [`Account::open`] refuses to load them
+/// and points the caller at [`migration::migrate_legacy_file`]; it never
+/// rewrites the file. Future versions (> [`SCHEMA_VERSION`]) are rejected
+/// with a clear "unsupported future version" error.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Errors returned by [`Account::open`].
+#[derive(Debug)]
+pub enum AccountError {
+    /// The file could not be read.
+    Io {
+        path: path::PathBuf,
+        source: std::io::Error,
+    },
+    /// The file is not valid JSON (or not a JSON object).
+    Json {
+        path: path::PathBuf,
+        source: serde_json::Error,
+    },
+    /// The file uses the legacy (unversioned, v1) format. Migration is a
+    /// separate, explicit operation; opening never rewrites the file.
+    LegacyRequiresMigration { path: path::PathBuf },
+    /// The file declares a schema version this build does not support.
+    UnsupportedSchemaVersion {
+        path: path::PathBuf,
+        found: u64,
+        supported: u64,
+    },
+    /// The file deserialized but failed structural validation
+    /// ([`validation::validate_account`]); errors are listed, never repaired.
+    InvalidAccount {
+        path: path::PathBuf,
+        issues: Vec<String>,
+    },
+}
+
+impl fmt::Display for AccountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AccountError::Io { path, source } => {
+                write!(f, "could not read account file {:?}: {}", path, source)
+            }
+            AccountError::Json { path, source } => {
+                write!(f, "account file {:?} is not valid JSON: {}", path, source)
+            }
+            AccountError::LegacyRequiresMigration { path } => {
+                write!(
+                    f,
+                    "account file {:?} uses the legacy (unversioned) format; \
+                     run migration first (app::migration::migrate_legacy_file) \
+                     — the file has not been modified",
+                    path
+                )
+            }
+            AccountError::UnsupportedSchemaVersion {
+                path,
+                found,
+                supported,
+            } => {
+                if *found > *supported {
+                    write!(
+                        f,
+                        "account file {:?} has schema_version {}, which is newer than \
+                         this build supports ({}) — upgrade Money Man before opening it",
+                        path, found, supported
+                    )
+                } else {
+                    write!(
+                        f,
+                        "account file {:?} has schema_version {}, which is older than \
+                         this build supports ({}); run migration first \
+                         (app::migration::migrate_legacy_file)",
+                        path, found, supported
+                    )
+                }
+            }
+            AccountError::InvalidAccount { path, issues } => {
+                write!(
+                    f,
+                    "account file {:?} failed structural validation (nothing was modified):\n{}",
+                    path,
+                    issues.join("\n")
+                )
+            }
+        }
+    }
+}
+
+impl error::Error for AccountError {}
 
 /**
  * An account contains all information about the user.
  *
  * The highest level of what the end user can see.
  *
- * It encapsulates a Portfoloio and some metadata
+ * It encapsulates a Portfolio and some metadata, and carries an explicit
+ * `schema_version` so the file format can evolve without ambiguity.
  */
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Account {
+    /// On-disk schema version (always [`SCHEMA_VERSION`] for files written
+    /// by this build; legacy files have no such field and must be migrated).
+    schema_version: u32,
     port: portfolio::Portfolio,
     name: String,
     date: String,
@@ -38,72 +138,168 @@ impl Account {
     pub fn new() -> Result<Account, Box<dyn error::Error>> {
         // Default account location is
         // %USERPROFILE%\AppData\Roaming\ButzIndustries\MoneyMan\data\acc.json
-        let binding = ProjectDirs::from("io", "ButzIndustries", "MoneyMan").unwrap();
-        let path = path::Path::new(binding.data_dir()).join("acc.json");
-        fs::create_dir_all(path.parent().unwrap())?;
+        let dirs = ProjectDirs::from("io", "ButzIndustries", "MoneyMan")
+            .ok_or("could not determine the project data directory")?;
+        let path = path::Path::new(dirs.data_dir()).join("acc.json");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
 
         log::info!("Creating new account at {:?}", path);
 
         let mut acc = Account {
+            schema_version: SCHEMA_VERSION,
             name: "Unknown".to_string(),
             date: "Today".to_string(),
             path: path.to_path_buf(),
             port: portfolio::Portfolio::new(),
         };
 
+        // Write to the computed path; errors propagate (no silent failure).
         acc.save()?;
 
         Ok(acc)
     }
 
-    pub fn open(acc_path: path::PathBuf) -> Result<Account, Box<dyn error::Error>> {
-        // let file_read = fs::read_to_string(acc_path);
-        let p = path::PathBuf::from("/home/butz/OneDrive/Documents/Finances/acc.json");
-        let file_read = fs::read_to_string(p);
+    /// Opens a schema-v2 account file.
+    ///
+    /// * Reads only `acc_path` (never writes anything back).
+    /// * Files without `schema_version` are legacy: returns
+    ///   [`AccountError::LegacyRequiresMigration`] without touching the file.
+    /// * Files with an unsupported (newer or older) version return
+    ///   [`AccountError::UnsupportedSchemaVersion`].
+    /// * Deserialized accounts are structurally validated
+    ///   ([`validation::validate_account`]); structural errors refuse the
+    ///   load, warnings are logged only. Nothing is ever auto-repaired.
+    pub fn open(acc_path: path::PathBuf) -> Result<Account, AccountError> {
+        let raw = fs::read(&acc_path).map_err(|e| AccountError::Io {
+            path: acc_path.clone(),
+            source: e,
+        })?;
 
-        match file_read {
-            Ok(raw_json) => {
-                let res_acc: Result<Account, serde_json::Error> = serde_json::from_str(&raw_json);
-
-                match res_acc {
-                    Ok(mut acc) => {
-                        acc.save()?;
-                        Ok(acc)
-                    }
-                    Err(e) => {
-                        log::error!("Failed to deserialzie Account: {}", &e);
-                        Err(Box::new(e))
-                    }
-                }
-            }
-            Err(e) => {
-                log::error!("Failed to parse account file: {}", &e);
-                Err(Box::new(e))
-            }
+        // Version probe: distinguish legacy (no key), current, and unknown.
+        let probe: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| AccountError::Json {
+                path: acc_path.clone(),
+                source: e,
+            })?;
+        if !probe.is_object() {
+            return Err(AccountError::InvalidAccount {
+                path: acc_path,
+                issues: vec!["account file is not a JSON object".to_string()],
+            });
         }
+        let version = match probe.get("schema_version") {
+            None => return Err(AccountError::LegacyRequiresMigration { path: acc_path }),
+            Some(v) => match v.as_u64() {
+                Some(v) => v,
+                None => {
+                    return Err(AccountError::InvalidAccount {
+                        path: acc_path,
+                        issues: vec!["schema_version is not an unsigned integer".to_string()],
+                    })
+                }
+            },
+        };
+        if version != SCHEMA_VERSION as u64 {
+            return Err(AccountError::UnsupportedSchemaVersion {
+                path: acc_path,
+                found: version,
+                supported: SCHEMA_VERSION as u64,
+            });
+        }
+
+        let mut acc: Account = serde_json::from_slice(&raw).map_err(|e| AccountError::Json {
+            path: acc_path.clone(),
+            source: e,
+        })?;
+
+        // The account's current path becomes the path it was opened from. The
+        // `path` field stored in the file may be stale (e.g. written on
+        // another machine) and is never used for I/O until updated here.
+        acc.path = acc_path.clone();
+
+        // Structural validation: errors block the load; warnings are logged.
+        let report = validation::validate_account(&acc);
+        for w in report.warnings() {
+            log::warn!("account validation warning: {}", w);
+        }
+        if !report.is_clean() {
+            return Err(AccountError::InvalidAccount {
+                path: acc_path,
+                issues: report.errors().iter().map(|i| i.to_string()).collect(),
+            });
+        }
+
+        log::info!("Opened account from {:?}", acc_path);
+        // CRITICAL: do NOT save here - loading must not write
+        Ok(acc)
     }
 
     pub fn save(&mut self) -> Result<(), Box<dyn error::Error>> {
         self.save_as(&self.path.clone())
     }
 
+    /// Save the account to `acc_path` atomically.
+    ///
+    /// Strategy (Phase 1 review): serialize first, write a temporary file in
+    /// the destination's directory, flush + synchronize it, then replace the
+    /// destination with a same-directory rename. The previous valid account
+    /// file survives any failure before the rename, temporary files are
+    /// removed after failures, and the in-memory current path changes only
+    /// after a fully successful save.
     pub fn save_as(&mut self, acc_path: &path::Path) -> Result<(), Box<dyn error::Error>> {
-        self.port.calc_holdings();
-        let js = serde_json::to_string(&self)?;
-        let p = path::PathBuf::from("/home/butz/OneDrive/Documents/Finances/acc.json");
+        // 1) Serialize BEFORE touching the destination or any in-memory state.
+        //    A staged copy records the destination in the on-disk `path` field
+        //    without mutating `self`.
+        let mut staged = self.clone();
+        staged.path = acc_path.to_path_buf();
+        let bytes = serde_json::to_vec(&staged)?;
 
-        let _wr = fs::write(p, js);
+        // 2-5) Atomic write (see atomic_write_bytes for platform semantics).
+        atomic_write_bytes(acc_path, &bytes)?;
 
+        // 6) Success: the destination now holds the full account. Only now does
+        //    the in-memory current path change (save-as semantics).
+        self.path = acc_path.to_path_buf();
+        log::info!("Saved account to {:?}", acc_path);
         Ok(())
     }
 
+    /// Assembles an account from parts (crate-internal; used by migration and
+    /// tests). `schema_version` is stored as given.
+    pub(crate) fn assemble(
+        schema_version: u32,
+        port: portfolio::Portfolio,
+        name: String,
+        date: String,
+        path: path::PathBuf,
+    ) -> Account {
+        Account {
+            schema_version,
+            port,
+            name,
+            date,
+            path,
+        }
+    }
+
     // Getters
+    pub fn get_path(&self) -> &path::Path {
+        &self.path
+    }
+
     pub fn get_name(&self) -> &str {
         &self.name
     }
 
     pub fn get_date(&self) -> &str {
         &self.date
+    }
+
+    /// The on-disk schema version this account was loaded/written with.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
     }
 
     pub fn get_portfolio(&self) -> &portfolio::Portfolio {
@@ -113,4 +309,74 @@ impl Account {
     pub fn get_portfolio_mut(&mut self) -> &mut portfolio::Portfolio {
         &mut self.port
     }
+}
+
+/// Atomically writes `bytes` to `acc_path`.
+///
+/// Strategy (Phase 1 review, shared with [`Account::save_as`] and
+/// [`migration::migrate_legacy_file`]):
+///
+/// 1. Create a temporary file in the DESTINATION's directory with
+///    `create_new` (never clobbers an unrelated existing file). Keeping the
+///    temp file on the same filesystem makes the replacement rename atomic.
+/// 2. Write the complete contents, then flush + synchronize so the data is on
+///    stable storage BEFORE the destination is replaced. Any failure leaves
+///    the previous valid file intact; the temp file is removed.
+/// 3. Close explicitly (matters on Windows), then replace the destination
+///    with a same-directory rename:
+///      - Unix: rename(2) atomically replaces the destination.
+///      - Windows: std::fs::rename uses MoveFileEx with
+///        MOVEFILE_REPLACE_EXISTING — an atomic same-volume replace. It fails
+///        with a sharing violation if the destination is locked by another
+///        process (e.g. cloud sync); that error is returned and the original
+///        file is preserved.
+///
+/// Durability note: the directory entry after the rename is best-effort (no
+/// directory fsync), which matches what cloud-synced folders already tolerate.
+pub(crate) fn atomic_write_bytes(
+    acc_path: &path::Path,
+    bytes: &[u8],
+) -> Result<(), std::io::Error> {
+    let dir = match acc_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => path::PathBuf::from("."),
+    };
+
+    let file_name = acc_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "account".to_string());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = dir.join(format!(
+        ".{}-{}-{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos
+    ));
+
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+
+    let write_result = tmp_file
+        .write_all(bytes)
+        .and_then(|()| tmp_file.flush())
+        .and_then(|()| tmp_file.sync_all());
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    // Close explicitly before the rename (matters on Windows).
+    drop(tmp_file);
+
+    if let Err(e) = fs::rename(&tmp_path, acc_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
 }

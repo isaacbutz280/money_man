@@ -21,4 +21,6 @@ egui_plot = "0.28.1"
 
 [features]
 default = []
-persistence = ["eframe/persistence", "serde"] # Enable if you want to persist app state on shutdown
+# NOTE: the `persistence` feature was removed in Phase 1 (briefing B9): its
+# only use referenced an undefined `slf` and never compiled. The optional
+# `serde` dependency remains for `VopeMgr`'s cfg_attr derives.

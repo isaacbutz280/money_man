@@ -1,0 +1,57 @@
+{
+  "port": {
+    "envelopes": [
+      {
+        "name": "Groceries",
+        "budget": { "amount": 400.0 },
+        "actual_amount": { "amount": -98.54 },
+        "transactions": [
+          "2023-01-05 | Fixture Market | $-42.10",
+          "2023-01-12 | Split Vendor Co | $-30.00",
+          "2023-01-19 | Fixture Market | $-18.45",
+          "2023-01-22 | Fixture Store, #123 | $-7.99"
+        ]
+      },
+      {
+        "name": "Gas + Tolls",
+        "budget": { "amount": 150.0 },
+        "actual_amount": { "amount": -114.15 },
+        "transactions": [
+          "2023-01-08 | Fixture Fuel | $-55.75",
+          "2023-01-12 | Split Vendor Co | $-30.00",
+          "2023-01-25 | Fixture Fuel | $-28.40"
+        ]
+      },
+      {
+        "name": "Zero Budget",
+        "budget": { "amount": 0.0 },
+        "actual_amount": { "amount": 0.0 },
+        "transactions": []
+      },
+      {
+        "name": "Savings",
+        "budget": { "amount": 200.0 },
+        "actual_amount": { "amount": 1250.01 },
+        "transactions": [
+          "2023-02-01 | Paycheck Direct Deposit | $1250.00",
+          "2023-01-15 | Interest Accrual | $0.01"
+        ]
+      }
+    ],
+    "ignored": {
+      "name": "Ignore",
+      "budget": { "amount": 0.0 },
+      "actual_amount": { "amount": 0.0 },
+      "transactions": [
+        "2023-01-03 | Keep the Change Transfer | $0.35",
+        "2023-01-20 | Transfer to Account 4676 | $-2.50",
+        "2023-02-14 | Monthly Service Fee | $-5.00"
+      ]
+    },
+    "budgeted": { "amount": 750.0 },
+    "holdings": { "amount": 1037.32 }
+  },
+  "name": "Fixture Account",
+  "date": "Today",
+  "path": "/tmp/moneyman-fixture/acc.json"
+}

@@ -43,10 +43,6 @@ impl Content for AccMgmt {
         // For now, we will never leave this screen
         None
     }
-
-    fn content_tag(&self) -> String {
-        "acc_mgmt".to_string()
-    }
 }
 
 impl AccMgmt {
@@ -98,17 +94,16 @@ impl AccMgmt {
 
                 let p = self.acc.get_portfolio();
 
-                egui::ScrollArea::new([false, true])
-                    .show(ui, |scroll_ui| {
-                        scroll_ui.vertical_centered(|ui| {
-                            ui.label(format!("Net Worth: {}", p.view_holdings()));
-                            ui.separator();
-                            ui.label(format!("Total Budget: {}", p.view_budgeted()))
-                        });
-                        scroll_ui.separator();
-
-                        scroll_ui.add(acc_table::VertAccDisp::new(p.view_vopes().clone()));
+                egui::ScrollArea::new([false, true]).show(ui, |scroll_ui| {
+                    scroll_ui.vertical_centered(|ui| {
+                        ui.label(format!("Net Worth: {}", p.view_holdings()));
+                        ui.separator();
+                        ui.label(format!("Total Budget: {}", p.view_budgeted()))
                     });
+                    scroll_ui.separator();
+
+                    scroll_ui.add(acc_table::VertAccDisp::new(p.view_vopes().clone()));
+                });
 
                 ui.separator();
             });
