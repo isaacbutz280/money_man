@@ -32,7 +32,14 @@
 //! [`crate::validation::validate_balances`] reports this as a diagnostic,
 //! never as an error and never auto-repairing it.
 
-use crate::{assign::{AssignError, AssignPlan}, envelope, money::Money, transaction, vope};
+use crate::{
+    assign::{AssignError, AssignPlan},
+    envelope,
+    money::Money,
+    transaction,
+    undo::{self, UndoError},
+    vope,
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -124,6 +131,14 @@ pub enum UndoEntry {
         /// Note after the operation; missing on Phase 3 entries.
         #[serde(default)]
         after_note: Option<String>,
+        /// Full allocation records (attribution included) for the *before*
+        /// state, when the operation came from a reassignment that had
+        /// something to restore. `None` on Phase 3 entries and on initial
+        /// assignments (nothing to restore); undo then restores amounts
+        /// with unknown attribution (`null`), which validation treats like
+        /// migrated records.
+        #[serde(default)]
+        before_allocation_details: Option<BTreeMap<String, transaction::EnvelopeAllocation>>,
     },
     /// Undo a balance transfer between two envelopes.
     #[serde(rename = "transfer")]
@@ -359,10 +374,234 @@ impl Portfolio {
                 .get(tx_id)
                 .map(current_note)
                 .unwrap_or(None),
+            // Initial assignments consume pending (unallocated) transactions:
+            // there is no previous allocation to restore.
+            before_allocation_details: None,
         });
         if self.undo_stack.len() > 50 {
             self.undo_stack.remove(0);
         }
+    }
+
+    /// The lifecycle state of a canonical transaction, derived from the
+    /// pending queue, the ignore bucket and its allocations. `None` if the
+    /// id is unknown or the transaction is in no state (malformed; the
+    /// validation layer flags it).
+    pub(crate) fn state_of(&self, tx_id: &str) -> Option<TxState> {
+        if self.pending_transaction_ids.iter().any(|id| id == tx_id) {
+            return Some(TxState::Pending);
+        }
+        if self.ignore.transaction_ids.iter().any(|id| id == tx_id) {
+            return Some(TxState::Ignored);
+        }
+        match self.transactions.get(tx_id) {
+            Some(transaction::Transaction::Bank(b)) if !b.allocations.is_empty() => {
+                Some(TxState::Assigned)
+            }
+            _ => None,
+        }
+    }
+
+    /// Undoes the TOP undo entry (Phase 4). All-or-nothing: every check
+    /// runs before any mutation; on error the portfolio is untouched.
+    /// Pops the entry only on success. See `crate::undo` for semantics.
+    pub(crate) fn undo_last_entry(&mut self) -> Result<undo::UndoOutcome, UndoError> {
+        let entry = match self.undo_stack.last() {
+            None => return Err(UndoError::NothingToUndo),
+            Some(e) => e.clone(),
+        };
+        let (
+            tx_id,
+            before_state,
+            after_state,
+            before_allocs,
+            after_allocs,
+            before_note,
+            after_note,
+            before_details,
+        ) = match &entry {
+            UndoEntry::Assignment {
+                transaction_id,
+                before_state: Some(bs),
+                after_state: Some(as_),
+                before_allocations,
+                after_allocations,
+                before_note,
+                after_note,
+                before_allocation_details,
+                ..
+            } => (
+                transaction_id.clone(),
+                *bs,
+                *as_,
+                before_allocations.clone(),
+                after_allocations.clone(),
+                before_note.clone(),
+                after_note.clone(),
+                before_allocation_details.clone(),
+            ),
+            // Phase 3 entries carry no state information; older kinds are
+            // not undoable here either. Never guess.
+            _ => return Err(UndoError::UnsupportedEntry),
+        };
+
+        // ---- validation (no mutation yet) ------------------------------
+        let tx = self
+            .transactions
+            .get(&tx_id)
+            .ok_or_else(|| UndoError::UnknownTransaction(tx_id.clone()))?;
+        let transaction::Transaction::Bank(bank) = tx else {
+            // Assignment entries only ever target bank transactions.
+            return Err(UndoError::UnsupportedEntry);
+        };
+        let amount = bank.amount;
+        for env_id in before_allocs.keys().chain(after_allocs.keys()) {
+            if !self.envelopes.contains_key(env_id) {
+                return Err(UndoError::UnknownEnvelope(env_id.clone()));
+            }
+        }
+        // Stale check: the current state and allocations must equal the
+        // entry's recorded "after" state. Notes are deliberately excluded.
+        if self.state_of(&tx_id) != Some(after_state) {
+            return Err(UndoError::StaleUndo);
+        }
+        let current_allocs: BTreeMap<String, Money> = bank
+            .allocations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.amount))
+            .collect();
+        if current_allocs != after_allocs {
+            return Err(UndoError::StaleUndo);
+        }
+        // Pre-compute every balance change with checked arithmetic so a
+        // failure anywhere aborts before any mutation.
+        let mut deltas: BTreeMap<String, Money> = BTreeMap::new();
+        for (env_id, amt) in &before_allocs {
+            deltas.insert(env_id.clone(), *amt);
+        }
+        for (env_id, amt) in &after_allocs {
+            let slot = deltas.entry(env_id.clone()).or_insert(Money::ZERO);
+            *slot = slot
+                .checked_sub(amt)
+                .ok_or_else(|| UndoError::Overflow)?;
+        }
+        for (env_id, delta) in &deltas {
+            let env = self
+                .envelopes
+                .get(env_id)
+                .ok_or_else(|| UndoError::UnknownEnvelope(env_id.clone()))?;
+            env.actual_amount
+                .checked_add(delta)
+                .ok_or_else(|| UndoError::Overflow)?;
+        }
+        let mut ignore_actual = self.ignore.actual_amount;
+        if before_state == TxState::Ignored {
+            ignore_actual = ignore_actual
+                .checked_add(&amount)
+                .ok_or_else(|| UndoError::Overflow)?;
+        }
+        if after_state == TxState::Ignored {
+            ignore_actual = ignore_actual
+                .checked_sub(&amount)
+                .ok_or_else(|| UndoError::Overflow)?;
+        }
+
+        // ---- mutate ----------------------------------------------------
+        // 1. Envelope balances (net deltas; already checked above).
+        for (env_id, delta) in &deltas {
+            if *delta == Money::ZERO {
+                continue;
+            }
+            if let Some(env) = self.envelopes.get_mut(env_id) {
+                env.actual_amount = env
+                    .actual_amount
+                    .checked_add(delta)
+                    .ok_or_else(|| UndoError::Overflow)?;
+            }
+        }
+        // 2. Drop the transaction from the envelope indexes named by the
+        //    entry's after-state allocations.
+        for env_id in after_allocs.keys() {
+            if let Some(env) = self.envelopes.get_mut(env_id) {
+                env.transaction_ids.retain(|id| id != &tx_id);
+            }
+        }
+        // 3. Leave the ignore bucket exactly as ignoring had entered it.
+        if after_state == TxState::Ignored {
+            if let Some(pos) = self.ignore.transaction_ids.iter().position(|id| id == &tx_id) {
+                self.ignore.transaction_ids.remove(pos);
+                if pos < self.ignore.allocations.len() {
+                    self.ignore.allocations.remove(pos);
+                }
+            }
+        }
+        // 4. Leave the pending queue (only an un-assignment ends there).
+        if after_state == TxState::Pending {
+            self.pending_transaction_ids.retain(|id| id != &tx_id);
+        }
+        // 5. Restore the record's allocations for the before state.
+        if let Some(tx) = self.transactions.get_mut(&tx_id) {
+            if let Some(map) = tx.bank_allocations_mut() {
+                map.clear();
+                if before_state == TxState::Assigned {
+                    for (env_id, amt) in &before_allocs {
+                        let (assigned_by, assigned_at) = before_details
+                            .as_ref()
+                            .and_then(|d| d.get(env_id))
+                            .map(|a| (a.assigned_by.clone(), a.assigned_at.clone()))
+                            .unwrap_or((None, None));
+                        map.insert(
+                            env_id.clone(),
+                            transaction::EnvelopeAllocation {
+                                amount: *amt,
+                                assigned_by,
+                                assigned_at,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        // 6. Envelope indexes for the before state.
+        if before_state == TxState::Assigned {
+            for env_id in before_allocs.keys() {
+                if let Some(env) = self.envelopes.get_mut(env_id) {
+                    if !env.transaction_ids.iter().any(|id| id == &tx_id) {
+                        env.transaction_ids.push(tx_id.clone());
+                    }
+                }
+                self.sort_transaction_ids(env_id);
+            }
+        }
+        // 7. Ignore bucket for the before state (record stays unallocated
+        //    per the ignore convention).
+        if before_state == TxState::Ignored {
+            self.ignore.push_allocation(tx_id.clone(), amount);
+        }
+        // 8. Pending queue for the before state, oldest-first.
+        if before_state == TxState::Pending {
+            self.pending_transaction_ids.push(tx_id.clone());
+            self.sort_pending_transaction_ids();
+        }
+        // 9. Ignore bucket balance (pre-checked).
+        self.ignore.actual_amount = ignore_actual;
+        // 10. Note rule: restore the before note only while the current
+        //     note still equals the entry's after note; a note edited after
+        //     the operation is left alone.
+        if let Some(tx) = self.transactions.get_mut(&tx_id) {
+            if current_note(tx) == after_note {
+                match tx {
+                    transaction::Transaction::Bank(b) => b.note = before_note,
+                    transaction::Transaction::EnvelopeTransfer(t) => t.note = before_note,
+                }
+            }
+        }
+        // 11. Success: pop the entry.
+        self.undo_stack.pop();
+        Ok(undo::UndoOutcome {
+            transaction_id: tx_id,
+            restored_state: before_state,
+        })
     }
 
     /// Sets or clears the note on a canonical transaction (bank or

@@ -24,6 +24,7 @@ pub mod migration;
 pub mod money;
 pub mod portfolio;
 pub mod transaction;
+pub mod undo;
 pub mod validation;
 pub mod vope;
 
@@ -435,29 +436,69 @@ impl Account {
     /// `None` if the id is unknown or the transaction is in no state
     /// (malformed; validation flags it).
     pub fn tx_state(&self, id: &str) -> Option<portfolio::TxState> {
-        if self
-            .port
-            .view_pending_transaction_ids()
+        self.port.state_of(id)
+    }
+
+    /// Summary of the topmost undo entry, if there is one that can be
+    /// undone (Phase 4). Returns `None` for an empty stack or for a top
+    /// entry that cannot be summarized (Phase 3 entries without state
+    /// information, or kinds undo does not handle).
+    pub fn peek_undo(&self) -> Option<undo::UndoSummary> {
+        let entry = self.port.view_undo_stack().last()?;
+        let (tx_id, state_before, state_after, after_allocs, performed_by, performed_at) =
+            match entry {
+                portfolio::UndoEntry::Assignment {
+                    transaction_id,
+                    before_state: Some(bs),
+                    after_state: Some(as_),
+                    after_allocations,
+                    performed_by,
+                    performed_at,
+                    ..
+                } => (
+                    transaction_id.clone(),
+                    *bs,
+                    *as_,
+                    after_allocations.clone(),
+                    performed_by.clone(),
+                    performed_at.clone(),
+                ),
+                _ => return None,
+            };
+        let tx = self.port.view_transactions().get(&tx_id)?;
+        let transaction::Transaction::Bank(bank) = tx else {
+            return None;
+        };
+        let envelopes_after = after_allocs
             .iter()
-            .any(|p| p == id)
-        {
-            return Some(portfolio::TxState::Pending);
-        }
-        if self
-            .port
-            .view_ignore()
-            .transaction_ids
-            .iter()
-            .any(|t| t == id)
-        {
-            return Some(portfolio::TxState::Ignored);
-        }
-        match self.port.view_transactions().get(id) {
-            Some(transaction::Transaction::Bank(b)) if !b.allocations.is_empty() => {
-                Some(portfolio::TxState::Assigned)
-            }
-            _ => None,
-        }
+            .map(|(env_id, amt)| {
+                let name = self
+                    .port
+                    .view_vopes()
+                    .get(env_id)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| env_id.clone());
+                (name, *amt)
+            })
+            .collect();
+        Some(undo::UndoSummary {
+            transaction_id: tx_id,
+            description: bank.description.clone(),
+            date: bank.date.to_string(),
+            amount: bank.amount,
+            state_before,
+            state_after,
+            envelopes_after,
+            performed_by,
+            performed_at,
+        })
+    }
+
+    /// Undoes the topmost assignment (Phase 4): all-or-nothing, the entry
+    /// is popped only on success, there is no redo. See `undo` for the
+    /// error variants and the staleness rule.
+    pub fn undo_last(&mut self) -> Result<undo::UndoOutcome, undo::UndoError> {
+        self.port.undo_last_entry()
     }
 
     pub fn get_transaction(&self, id: &str) -> Option<&transaction::Transaction> {
