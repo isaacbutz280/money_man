@@ -1,49 +1,87 @@
 //! Portfolio: envelopes ("Vopes"), the Ignore bucket, and the canonical
 //! transaction collection (schema v2).
 //!
-//! Structural changes from v1 (Phase 2):
+//! Structural changes from v1 (Phase 2) and the Phase 2b reshape:
 //!
-//! * **Canonical transactions.** Transactions live once in `transactions` and
-//!   are referenced by id from envelopes. A split across N envelopes is one
-//!   canonical record + N allocations; nothing is cloned into envelopes.
-//! * **Derived totals.** `budgeted` and `holdings` are no longer cached
-//!   fields; [`Portfolio::view_budgeted`] / [`Portfolio::view_holdings`]
-//!   compute them on demand, so they can never drift from the envelopes.
+//! * **Canonical transactions.** Transactions live once in `transactions`
+//!   (a `BTreeMap` keyed by fingerprint id) and are referenced by id from
+//!   envelopes. A split across N envelopes is one canonical record + N
+//!   allocations (stored on the transaction side); nothing is cloned into
+//!   envelopes.
+//! * **Envelope map.** `envelopes` is an `IndexMap` keyed by stable slug ids
+//!   (display order = insertion order). Each envelope records only *which*
+//!   transactions reference it (`transaction_ids`, sorted by `(date, id)`).
+//! * **Derived totals.** `budgeted` and `holdings` are computed on demand by
+//!   [`Portfolio::view_budgeted`] / [`Portfolio::view_holdings`], so they can
+//!   never drift from the envelopes.
 //! * **Exact money.** All amounts are [`crate::money::Money`] (integer minor
 //!   units). Assignment uses integer largest-remainder splitting, so splits
-//!   always sum exactly to the original amount (the old float residual is
-//!   gone; briefing B12 is fixed for new operations).
+//!   always sum exactly to the original amount (briefing B12 fixed for new
+//!   operations).
 //! * **Ignore bucket** is a dedicated slot ([`vope::Vope::ignore_bucket`])
 //!   with reserved id [`vope::IGNORE_BUCKET_ID`], never an ordinary envelope.
+//! * **Pending import queue / undo stack.** `pending_transaction_ids` and
+//!   `undo_stack` are Phase 3 features; Phase 2b defines their types, serde
+//!   and validation only. They are always empty in migrated files.
 //!
 //! Compatibility adapter (documented, per Phase 2 scope): `transfer_holdings`
 //! still moves `actual_amount` between envelopes only. It does **not** create
-//! canonical transaction records (Phase 2 forbids inventing transfer history),
-//! and budgets are unaffected. Because balances are persisted as-is, a
-//! transfer makes the envelope's persisted actual differ from the sum of its
-//! allocations; [`crate::validation::validate_balances`] reports this as a
-//! diagnostic, never as an error and never auto-repairing it.
+//! canonical transaction records (that is Phase 3), and budgets are
+//! unaffected. Because balances are persisted as-is, a transfer makes the
+//! envelope's persisted actual differ from the sum of its allocations;
+//! [`crate::validation::validate_balances`] reports this as a diagnostic,
+//! never as an error and never auto-repairing it.
 
-use crate::{money::Money, transaction, vope};
+use crate::{envelope, money::Money, transaction, vope};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, HashSet},
     error,
     io::ErrorKind,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// A portfolio is a collection of Vopes plus the canonical transaction
 /// collection and the special Ignore bucket.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Portfolio {
-    /// Ordinary envelopes (never includes the Ignore bucket).
-    envelopes: Vec<vope::Vope>,
+    /// Ordinary envelopes (never includes the Ignore bucket), keyed by stable
+    /// slug id. Insertion order is the display order.
+    envelopes: IndexMap<String, envelope::Envelope>,
     /// The special Ignore bucket (id [`vope::IGNORE_BUCKET_ID`]).
     ignore: vope::Vope,
-    /// Canonical transaction records. Every transaction assigned anywhere in
-    /// the account lives here exactly once; envelopes reference these by id.
-    transactions: Vec<transaction::Transaction>,
+    /// Canonical transaction records, keyed by fingerprint id
+    /// ([`crate::fingerprint::transaction_id`]). Every transaction assigned
+    /// anywhere in the account lives here exactly once.
+    transactions: BTreeMap<String, transaction::Transaction>,
+    /// Ids of imported transactions awaiting assignment (Phase 3 feature;
+    /// always empty in migrated files).
+    #[serde(default)]
+    pending_transaction_ids: Vec<String>,
+    /// Undo stack (Phase 3 feature; always empty in migrated files).
+    #[serde(default)]
+    undo_stack: Vec<UndoEntry>,
+}
+
+/// One undoable operation (Phase 3 feature; Phase 2b defines the type, serde
+/// and validation only — no operations push onto the stack yet).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum UndoEntry {
+    /// Undo an assignment of a transaction to an envelope.
+    #[serde(rename = "assign")]
+    Assign {
+        transaction_id: String,
+        envelope_id: String,
+    },
+    /// Undo a balance transfer between two envelopes.
+    #[serde(rename = "transfer")]
+    Transfer {
+        from_envelope_id: String,
+        to_envelope_id: String,
+        #[serde(rename = "amount_minor")]
+        amount: Money,
+    },
 }
 
 /// Canonical name for the ignore bucket. Legacy files may contain "Ignore",
@@ -52,41 +90,32 @@ pub struct Portfolio {
 /// any of the spellings case-insensitively.
 pub const IGNORE_BUCKET_NAME: &str = vope::IGNORE_BUCKET_NAME;
 
-/// Runtime id generator: `<prefix>:v2:<unix-nanos>-<counter>`. Uniqueness
-/// comes from the monotonic counter plus the timestamp; these ids are not
-/// content-derived (migration ids are `legacy:v1:<hash>` and stable).
-static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn next_runtime_id(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{}:v2:{}-{}", prefix, nanos, counter)
-}
-
 impl Portfolio {
     // This is public only so it can be called by the account
     pub(crate) fn new() -> Portfolio {
         Self {
-            envelopes: vec![],
+            envelopes: IndexMap::new(),
             ignore: vope::Vope::ignore_bucket(),
-            transactions: vec![],
+            transactions: BTreeMap::new(),
+            pending_transaction_ids: Vec::new(),
+            undo_stack: Vec::new(),
         }
     }
 
     /// Assembles a portfolio from already-built parts. Crate-internal: used
-    /// by the migration engine ([`crate::migration`]) and tests.
+    /// by the migration engine ([`crate::migration`]) and tests. The pending
+    /// queue and undo stack start empty (migration never invents them).
     pub(crate) fn assemble(
-        envelopes: Vec<vope::Vope>,
+        envelopes: IndexMap<String, envelope::Envelope>,
         ignore: vope::Vope,
-        transactions: Vec<transaction::Transaction>,
+        transactions: BTreeMap<String, transaction::Transaction>,
     ) -> Portfolio {
         Self {
             envelopes,
             ignore,
             transactions,
+            pending_transaction_ids: Vec::new(),
+            undo_stack: Vec::new(),
         }
     }
 
@@ -94,7 +123,8 @@ impl Portfolio {
     // Getters
     // ------------------------------------------------------------------
 
-    pub fn view_vopes(&self) -> &Vec<vope::Vope> {
+    /// The envelope map (keyed by stable id, in display order).
+    pub fn view_vopes(&self) -> &IndexMap<String, envelope::Envelope> {
         &self.envelopes
     }
 
@@ -103,16 +133,27 @@ impl Portfolio {
         &self.ignore
     }
 
-    /// The canonical transaction collection (read-only).
-    pub fn view_transactions(&self) -> &[transaction::Transaction] {
+    /// The canonical transaction collection (read-only), keyed by fingerprint
+    /// id.
+    pub fn view_transactions(&self) -> &BTreeMap<String, transaction::Transaction> {
         &self.transactions
+    }
+
+    /// Ids of transactions awaiting assignment (Phase 3 queue).
+    pub fn view_pending_transaction_ids(&self) -> &[String] {
+        &self.pending_transaction_ids
+    }
+
+    /// The undo stack (Phase 3 feature).
+    pub fn view_undo_stack(&self) -> &[UndoEntry] {
+        &self.undo_stack
     }
 
     /// Sum of envelope budgets. Derived on demand (v1 cached it; a cached
     /// value can drift, a derived one cannot).
     pub fn view_budgeted(&self) -> Money {
         self.envelopes
-            .iter()
+            .values()
             .fold(Money::ZERO, |acc, v| acc + v.budget)
     }
 
@@ -120,8 +161,16 @@ impl Portfolio {
     /// Ignore bucket (matching v1 `calc_holdings` semantics).
     pub fn view_holdings(&self) -> Money {
         self.envelopes
-            .iter()
+            .values()
             .fold(Money::ZERO, |acc, v| acc + v.actual_amount)
+    }
+
+    /// `true` if `id` names a transaction known to the portfolio: a canonical
+    /// record, an Ignore-bucket reference, or a pending-import id.
+    pub fn contains_transaction(&self, id: &str) -> bool {
+        self.transactions.contains_key(id)
+            || self.ignore.transaction_ids.iter().any(|t| t == id)
+            || self.pending_transaction_ids.iter().any(|t| t == id)
     }
 
     // ------------------------------------------------------------------
@@ -130,7 +179,9 @@ impl Portfolio {
 
     /// Adds a new vope to the Portfolio.
     ///
-    /// Returns `Ok(())` on success.
+    /// Returns `Ok(())` on success. The envelope id is the slug of the name
+    /// (collision-suffixed with `_2`, `_3`, ...); the id is stable across
+    /// later renames.
     ///
     /// Returns `Err(InvalidInput)` if the vope name is a duplicate — this
     /// includes the ignore-bucket spellings ("Ignore"/"Ignored", case
@@ -141,9 +192,10 @@ impl Portfolio {
             Err(Box::new(std::io::Error::from(ErrorKind::InvalidInput)))
         } else {
             // Allowed. Budgeted total is derived, so there is no cache to bump.
-            let id = next_runtime_id("vope");
+            let mut used: HashSet<String> = self.envelopes.keys().cloned().collect();
+            let id = envelope::unique_slug_id(name, &mut used);
             self.envelopes
-                .push(vope::Vope::new(id, name.to_string(), budget));
+                .insert(id, envelope::Envelope::new(name.to_string(), budget));
             Ok(())
         }
     }
@@ -162,8 +214,15 @@ impl Portfolio {
         match pos {
             Some(ind) => {
                 // Unwrap and remove are okay - we just checked for existence
-                if self.envelopes.get(ind).unwrap().actual_amount.is_zero() {
-                    self.envelopes.remove(ind);
+                if self
+                    .envelopes
+                    .get_index(ind)
+                    .unwrap()
+                    .1
+                    .actual_amount
+                    .is_zero()
+                {
+                    self.envelopes.shift_remove_index(ind);
                     Ok(())
                 } else {
                     Err(Box::new(std::io::Error::from(ErrorKind::InvalidData)))
@@ -176,9 +235,10 @@ impl Portfolio {
     /// Moves `amount` from one envelope's persisted actual balance to another's.
     ///
     /// Compatibility adapter (Phase 2 scope): transfers adjust balances only.
-    /// They deliberately create **no** canonical transaction record and touch
-    /// no budgets (v1 semantics, preserved). Holdings are derived, so they
-    /// stay consistent automatically.
+    /// They deliberately create **no** canonical transaction record (the
+    /// `envelope_transfer` variant exists for Phase 3) and touch no budgets
+    /// (v1 semantics, preserved). Holdings are derived, so they stay
+    /// consistent automatically.
     pub fn transfer_holdings(
         &mut self,
         from_name: &str,
@@ -191,7 +251,7 @@ impl Portfolio {
         // amount from the source vope.
         let from_exists = self
             .envelopes
-            .iter()
+            .values()
             .any(|v| v.name.eq_ignore_ascii_case(from_name));
         if !from_exists {
             return Err(Box::new(std::io::Error::from(ErrorKind::InvalidData)));
@@ -199,7 +259,7 @@ impl Portfolio {
 
         let dest_exists = self
             .envelopes
-            .iter()
+            .values()
             .any(|v| v.name.eq_ignore_ascii_case(dest_name));
         if !dest_exists {
             return Err(Box::new(std::io::Error::from(ErrorKind::InvalidData)));
@@ -211,14 +271,14 @@ impl Portfolio {
         // and Phase 2 forbids inventing historical transfer records.
         let from = self
             .envelopes
-            .iter_mut()
+            .values_mut()
             .find(|v| v.name.eq_ignore_ascii_case(from_name))
             .unwrap(); // safe: existence checked above
         from.actual_amount -= amount;
 
         let dest = self
             .envelopes
-            .iter_mut()
+            .values_mut()
             .find(|v| v.name.eq_ignore_ascii_case(dest_name))
             .unwrap(); // safe: existence checked above
         dest.actual_amount += amount;
@@ -230,6 +290,11 @@ impl Portfolio {
     /// Given a set of Transactions, returns a list removing all duplicates
     /// (within the input and against the canonical collection, which already
     /// includes transactions routed to the Ignore bucket).
+    ///
+    /// Lookup is by fingerprint id ([`crate::fingerprint::transaction_id`]),
+    /// which is derived from the record's content — equivalent to the old
+    /// content-equality scan, and it also filters rows already present in the
+    /// Ignore bucket or the pending queue ([`Self::contains_transaction`]).
     pub fn clean_transaction_list(&self, list: &mut Vec<transaction::Transaction>) {
         // Remove any duplicates in the input
         list.sort();
@@ -237,7 +302,7 @@ impl Portfolio {
 
         // Remove anything already catalogued (envelopes and ignore bucket
         // both reference the same canonical records).
-        list.retain(|t| !self.transactions.contains(t));
+        list.retain(|t| !self.contains_transaction(&t.fingerprint_id()));
     }
 
     /// Distributes `trans` across the named envelopes (and/or the Ignore
@@ -249,9 +314,10 @@ impl Portfolio {
     ///   weight (UI-only, transient — not stored money), converted to integer
     ///   thousandths and clamped at zero. If the weights sum to zero, the
     ///   split falls back to even (v1 produced NaN deposits in this case).
-    /// * The canonical record is created once (id assigned) or reused by
-    ///   content identity if an equal record already exists. Each target gets
-    ///   one allocation; allocations always sum exactly to the amount.
+    /// * The canonical record is created once (keyed by its fingerprint id)
+    ///   or reused if a record with the same content already exists. Each
+    ///   target gets one allocation; allocations always sum exactly to the
+    ///   amount.
     pub fn assign_transaction(
         &mut self,
         names: &[(&str, f32)],
@@ -292,19 +358,15 @@ impl Portfolio {
             weights = names.iter().map(|_| 1).collect();
         }
 
-        let shares = split_amount_minor(trans.amount.minor_units(), &weights);
+        let shares = split_amount_minor(trans.amount().minor_units(), &weights);
 
-        // Catalogue the canonical record (create or reuse by content).
-        let canonical_id = match self.transactions.iter().position(|t| t == trans) {
-            Some(pos) => self.transactions[pos].id.clone(),
-            None => {
-                let id = next_runtime_id("tx");
-                let mut record = trans.clone();
-                record.id = id.clone();
-                self.transactions.push(record);
-                id
-            }
-        };
+        // Catalogue the canonical record under its fingerprint id (create or
+        // reuse by content — the fingerprint is derived from the content).
+        let canonical_id = trans.fingerprint_id();
+        if !self.transactions.contains_key(&canonical_id) {
+            self.transactions
+                .insert(canonical_id.clone(), trans.clone());
+        }
 
         // Apply allocations. Overflow here is physically impossible (it would
         // require a balance within one share of i64::MAX minor units, i.e.
@@ -315,44 +377,59 @@ impl Portfolio {
                 self.ignore.push_allocation(canonical_id.clone(), amount);
                 self.ignore.actual_amount += amount;
             } else {
-                let v = self
+                let env_id = self
                     .envelopes
-                    .iter_mut()
-                    .find(|v| v.name.eq_ignore_ascii_case(name))
+                    .iter()
+                    .find(|(_, v)| v.name.eq_ignore_ascii_case(name))
+                    .map(|(id, _)| id.clone())
                     .unwrap(); // safe: validated above
-                v.push_allocation(canonical_id.clone(), amount);
-                v.actual_amount += amount;
+                {
+                    let env = self.envelopes.get_mut(&env_id).unwrap();
+                    if !env.transaction_ids.contains(&canonical_id) {
+                        env.transaction_ids.push(canonical_id.clone());
+                    }
+                    env.actual_amount += amount;
+                }
+                self.sort_transaction_ids(&env_id);
+
+                let alloc = transaction::EnvelopeAllocation {
+                    amount,
+                    assigned_by: None,
+                    assigned_at: None,
+                };
+                self.transactions
+                    .get_mut(&canonical_id)
+                    .unwrap()
+                    .bank_allocations_mut()
+                    .expect("assign_transaction catalogues bank transactions")
+                    .insert(env_id, alloc);
             }
         }
 
         Ok(())
     }
 
-    /// History of an envelope, in reference order, resolved from the canonical
-    /// collection. Exact, case-sensitive name match (v1 semantics); returns an
-    /// error for unknown names or dangling references.
+    /// History of an envelope, in `(date, id)` order, resolved from the
+    /// canonical collection. Exact, case-sensitive name match (v1 semantics);
+    /// returns an error for unknown names or dangling references.
     pub fn get_vope_history(
         &self,
         name: &str,
     ) -> Result<Vec<transaction::Transaction>, Box<dyn error::Error>> {
         let v = self
             .envelopes
-            .iter()
+            .values()
             .find(|v| v.name == name)
             .ok_or_else(|| Box::new(std::io::Error::from(ErrorKind::InvalidInput)))?;
 
         let mut out = Vec::with_capacity(v.transaction_ids.len());
         for id in &v.transaction_ids {
-            let t = self
-                .transactions
-                .iter()
-                .find(|t| &t.id == id)
-                .ok_or_else(|| {
-                    Box::new(std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("dangling transaction reference {:?} in vope {:?}", id, name),
-                    ))
-                })?;
+            let t = self.transactions.get(id).ok_or_else(|| {
+                Box::new(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("dangling transaction reference {:?} in vope {:?}", id, name),
+                ))
+            })?;
             out.push(t.clone());
         }
         Ok(out)
@@ -377,7 +454,7 @@ impl Portfolio {
         self.is_ignore_name(name)
             || self
                 .envelopes
-                .iter()
+                .values()
                 .any(|v| v.name.eq_ignore_ascii_case(name))
     }
 
@@ -393,6 +470,20 @@ impl Portfolio {
     fn get_vope_pos(&self, _name: &str) -> Option<usize> {
         // KNOWN-BUG (briefing B4): still todo!(); remove_vope panics. Phase 4.
         todo!()
+    }
+
+    /// Re-sorts one envelope's `transaction_ids` ascending by
+    /// `(date, id)`. Ids missing from the canonical collection sort first
+    /// (structural validation flags dangling references).
+    fn sort_transaction_ids(&mut self, env_id: &str) {
+        if let Some(env) = self.envelopes.get_mut(env_id) {
+            let transactions = &self.transactions;
+            env.transaction_ids.sort_by(|a, b| {
+                let da = transactions.get(a).map(|t| t.date());
+                let db = transactions.get(b).map(|t| t.date());
+                da.cmp(&db).then_with(|| a.cmp(b))
+            });
+        }
     }
 }
 
@@ -440,7 +531,7 @@ impl std::fmt::Display for Portfolio {
             self.view_holdings()
         )?;
 
-        for v in &self.envelopes {
+        for v in self.envelopes.values() {
             writeln!(f, "  {} | {} | {}\n", v.name, v.actual_amount, v.budget)?;
         }
 

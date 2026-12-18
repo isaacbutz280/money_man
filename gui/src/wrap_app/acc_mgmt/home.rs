@@ -22,7 +22,7 @@ impl super::AccDisp for Home {
                 });
 
                 let t = acc.get_portfolio().view_vopes()
-                    .iter()
+                    .values()
                     .map(|d| (d.name.as_str(), d.budget.as_f64()))
                     .collect::<Vec<(&str, f64)>>();
 

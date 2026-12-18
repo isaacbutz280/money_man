@@ -1,0 +1,136 @@
+//! Budget envelope ("Vope") definitions for schema v2 (flat wire shape).
+//!
+//! An envelope is a small record in the account's `envelopes` map:
+//!
+//! * its display `name` (typos and all — migration preserves names verbatim,
+//!   e.g. `"Mortgate"`),
+//! * a persisted `budget` and `actual_amount` (exact minor units; balances are
+//!   persisted, never recomputed at startup),
+//! * `transaction_ids`: the ids of the canonical transactions allocated to
+//!   this envelope, sorted ascending by `(date, id)`.
+//!
+//! The envelope's **id** is the map key in `Account.envelopes`. It is a slug
+//! of the name at creation time (lowercase, non-alphanumerics → `_`, runs
+//! collapsed, trimmed; collisions get `_2`, `_3`, ...). The id is stable:
+//! renaming an envelope changes only `name`, never the id.
+//!
+//! Per-envelope allocation amounts live on the transaction side
+//! (`transactions[tx_id].allocations[envelope_id]`), not here — an envelope
+//! only records *which* transactions reference it.
+
+use crate::money::Money;
+use serde::{Deserialize, Serialize};
+
+/// A budgeting envelope ("Vope").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    /// Display name (preserved verbatim from source data, typos included).
+    /// Editable; the envelope id (the `envelopes` map key) never changes.
+    pub name: String,
+    /// Persisted monthly budget, exact minor units. Serialized as
+    /// `budget_minor`.
+    #[serde(rename = "budget_minor")]
+    pub budget: Money,
+    /// Persisted actual balance, exact minor units. Serialized as
+    /// `actual_amount_minor`. Persisted as-is; startup never recalculates it.
+    #[serde(rename = "actual_amount_minor")]
+    pub actual_amount: Money,
+    /// Ids of canonical transactions allocated to this envelope, sorted
+    /// ascending by `(date, id)`. No transaction data is stored here.
+    #[serde(default)]
+    pub transaction_ids: Vec<String>,
+}
+
+impl Envelope {
+    /// Builds a new empty envelope with the given name and budget.
+    pub fn new(name: String, budget: Money) -> Envelope {
+        Envelope {
+            name,
+            budget,
+            actual_amount: Money::ZERO,
+            transaction_ids: Vec::new(),
+        }
+    }
+
+    /// Sets the persisted actual balance (crate-internal; used by migration
+    /// to restore legacy balances verbatim).
+    pub(crate) fn with_actual(mut self, actual: Money) -> Envelope {
+        self.actual_amount = actual;
+        self
+    }
+}
+
+/// Builds the slug used as an envelope id: lowercase, every run of
+/// non-alphanumeric characters becomes a single `_`, leading/trailing `_`
+/// are trimmed. Examples: `"Gas + Tolls"` → `"gas_tolls"`,
+/// `"TV Subs + spotify"` → `"tv_subs_spotify"`.
+///
+/// Collision handling (`_2`, `_3`, ...) is the caller's job — see
+/// [`crate::portfolio::Portfolio::add_vope`] and [`crate::migration`].
+pub fn slugify_name(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut pending_underscore = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_underscore && !slug.is_empty() {
+                slug.push('_');
+            }
+            pending_underscore = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            pending_underscore = true;
+        }
+    }
+    slug
+}
+
+/// Returns a collision-free envelope id derived from `name`: the slug of the
+/// name, with `_2`, `_3`, ... appended until `used` does not contain it. An
+/// empty slug (name with no alphanumerics) falls back to `"envelope"`.
+pub(crate) fn unique_slug_id(name: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let base = {
+        let s = slugify_name(name);
+        if s.is_empty() {
+            "envelope".to_string()
+        } else {
+            s
+        }
+    };
+    let mut candidate = base.clone();
+    let mut n = 2u32;
+    while used.contains(&candidate) {
+        candidate = format!("{}_{}", base, n);
+        n += 1;
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_basic() {
+        assert_eq!(slugify_name("Groceries"), "groceries");
+        assert_eq!(slugify_name("Gas + Tolls"), "gas_tolls");
+        assert_eq!(slugify_name("TV Subs + spotify"), "tv_subs_spotify");
+        assert_eq!(slugify_name("  Zero   Budget  "), "zero_budget");
+        assert_eq!(slugify_name("Mortgate"), "mortgate");
+    }
+
+    #[test]
+    fn slug_degenerate() {
+        assert_eq!(slugify_name("+++"), "");
+        assert_eq!(slugify_name(""), "");
+    }
+
+    #[test]
+    fn unique_slug_collisions() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(unique_slug_id("Groceries", &mut used), "groceries");
+        assert_eq!(unique_slug_id("groceries", &mut used), "groceries_2");
+        assert_eq!(unique_slug_id("Groceries!", &mut used), "groceries_3");
+        assert_eq!(unique_slug_id("+++", &mut used), "envelope");
+    }
+}

@@ -4,6 +4,7 @@ use log;
 use serde;
 use serde_json;
 use std::{
+    collections::BTreeMap,
     error, fmt, fs,
     io::Write,
     path::{self},
@@ -11,6 +12,7 @@ use std::{
 };
 
 // Define and re-export crate modules
+pub mod envelope;
 pub mod fingerprint;
 pub mod legacy;
 pub mod migration;
@@ -114,21 +116,47 @@ impl fmt::Display for AccountError {
 impl error::Error for AccountError {}
 
 /**
+ * A user known to the account. `assigned_by` / `performed_by` references on
+ * transactions point at these ids; structural validation rejects unknown
+ * user ids.
+ */
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct User {
+    /// Login name (stable key in the account's `users` map).
+    pub username: String,
+    /// Friendly display name.
+    pub display_name: String,
+}
+
+/**
  * An account contains all information about the user.
  *
- * The highest level of what the end user can see.
- *
- * It encapsulates a Portfolio and some metadata, and carries an explicit
+ * The highest level of what the end user can see. It carries an explicit
  * `schema_version` so the file format can evolve without ambiguity.
+ *
+ * Wire shape (schema v2, flat): `schema_version`, `name`, `date`, `users`,
+ * then the portfolio's fields (`envelopes`, `ignore`, `transactions`,
+ * `pending_transaction_ids`, `undo_stack`) flattened at the top level.
  */
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Account {
     /// On-disk schema version (always [`SCHEMA_VERSION`] for files written
     /// by this build; legacy files have no such field and must be migrated).
     schema_version: u32,
-    port: portfolio::Portfolio,
+    /// Account display name.
     name: String,
+    /// Account date string (v1 carried it verbatim; migration preserves it).
     date: String,
+    /// Known users, keyed by user id. Empty in migrated files.
+    #[serde(default)]
+    users: BTreeMap<String, User>,
+    /// The portfolio (envelopes, Ignore bucket, canonical transactions, pending
+    /// queue, undo stack), flattened into the top-level JSON object.
+    #[serde(flatten)]
+    port: portfolio::Portfolio,
+    /// Current file path. Never serialized (`#[serde(skip)]`): the path an
+    /// account is opened/saved from is set by the caller, not by the file.
+    #[serde(skip)]
     path: path::PathBuf,
 }
 
@@ -152,6 +180,7 @@ impl Account {
             schema_version: SCHEMA_VERSION,
             name: "Unknown".to_string(),
             date: "Today".to_string(),
+            users: BTreeMap::new(),
             path: path.to_path_buf(),
             port: portfolio::Portfolio::new(),
         };
@@ -271,6 +300,7 @@ impl Account {
     /// tests). `schema_version` is stored as given.
     pub(crate) fn assemble(
         schema_version: u32,
+        users: BTreeMap<String, User>,
         port: portfolio::Portfolio,
         name: String,
         date: String,
@@ -278,6 +308,7 @@ impl Account {
     ) -> Account {
         Account {
             schema_version,
+            users,
             port,
             name,
             date,
@@ -309,6 +340,11 @@ impl Account {
 
     pub fn get_portfolio_mut(&mut self) -> &mut portfolio::Portfolio {
         &mut self.port
+    }
+
+    /// Known users, keyed by user id.
+    pub fn get_users(&self) -> &BTreeMap<String, User> {
+        &self.users
     }
 }
 

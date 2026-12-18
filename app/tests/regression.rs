@@ -154,12 +154,38 @@ fn migrated_account(tag: &str) -> (Account, PathBuf) {
     (acc, dst)
 }
 
-fn vope<'a>(acc: &'a Account, name: &str) -> &'a app::vope::Vope {
+fn vope<'a>(acc: &'a Account, name: &str) -> &'a app::envelope::Envelope {
+    acc.get_portfolio()
+        .view_vopes()
+        .values()
+        .find(|v| v.name == name)
+        .unwrap_or_else(|| panic!("no vope named {}", name))
+}
+
+/// Stable envelope id for the envelope with display name `name`.
+fn env_id(acc: &Account, name: &str) -> String {
     acc.get_portfolio()
         .view_vopes()
         .iter()
-        .find(|v| v.name == name)
+        .find(|(_, v)| v.name == name)
         .unwrap_or_else(|| panic!("no vope named {}", name))
+        .0
+        .clone()
+}
+
+/// The allocation amount envelope `env_name` holds on canonical record
+/// `tx_id` (Phase 2b: allocations live on the transaction side).
+fn allocation_of(acc: &Account, env_name: &str, tx_id: &str) -> Money {
+    let id = env_id(acc, env_name);
+    match acc
+        .get_portfolio()
+        .view_transactions()
+        .get(tx_id)
+        .unwrap_or_else(|| panic!("no canonical record {:?}", tx_id))
+    {
+        Transaction::Bank(b) => b.allocations[&id].amount,
+        _ => panic!("record {:?} is not a bank transaction", tx_id),
+    }
 }
 
 /// Migrates the fixture, mutates the resulting v2 JSON with `mutate`, and
@@ -495,25 +521,28 @@ fn money_serde_is_bare_integer_minor_units() {
 
 #[test]
 fn transaction_identity_is_content_not_id() {
-    let a = Transaction::cataloged(
-        "legacy:v1:aaa".into(),
-        date(2023, 1, 5),
-        "Store".into(),
-        m(-1000),
+    // Phase 2b: identity is the content itself; the map key is the record's
+    // fingerprint (`bank:v1:<sha256>` of the content), so identical content
+    // always yields the same id and distinct content never shares one.
+    let a = tx(2023, 1, 5, "Store", -1000);
+    let b = tx(2023, 1, 5, "Store", -1000);
+    assert_eq!(a, b, "same content => same transaction");
+    assert_eq!(
+        a.fingerprint_id(),
+        b.fingerprint_id(),
+        "same content => same fingerprint id"
     );
-    let b = Transaction::cataloged(
-        "legacy:v1:bbb".into(),
-        date(2023, 1, 5),
-        "Store".into(),
-        m(-1000),
-    );
-    assert_eq!(a, b, "same content, different ids => same transaction");
     let c = tx(2023, 1, 5, "Store", -1001);
     assert_ne!(a, c, "different amount => different transaction");
     let d = tx(2023, 1, 6, "Store", -1000);
     assert_ne!(a, d, "different date => different transaction");
     let e = tx(2023, 1, 5, "Store!", -1000);
     assert_ne!(a, e, "different description => different transaction");
+    assert_ne!(
+        a.fingerprint_id(),
+        c.fingerprint_id(),
+        "different content => different fingerprint id"
+    );
 }
 
 #[test]
@@ -535,14 +564,14 @@ fn transaction_ordering_is_date_then_desc_then_amount() {
         tx(2023, 1, 4, "Z", -10),
     ];
     v.sort();
-    assert_eq!(v[0].desc, "Z"); // earliest date first
-    assert_eq!(v[1].desc, "A");
-    assert_eq!(v[2].desc, "B");
+    assert_eq!(v[0].description(), "Z"); // earliest date first
+    assert_eq!(v[1].description(), "A");
+    assert_eq!(v[2].description(), "B");
     // Same date+desc: lower amount first.
     let mut v2 = vec![tx(2023, 1, 5, "A", -5), tx(2023, 1, 5, "A", -15)];
     v2.sort();
-    assert_eq!(v2[0].amount, m(-15));
-    assert_eq!(v2[1].amount, m(-5));
+    assert_eq!(v2[0].amount(), m(-15));
+    assert_eq!(v2[1].amount(), m(-5));
 }
 
 #[test]
@@ -556,7 +585,7 @@ fn sort_and_dedup_remove_only_exact_duplicates() {
     v.sort();
     v.dedup();
     assert_eq!(v.len(), 3);
-    assert!(v.iter().any(|t| t.amount == m(-11)));
+    assert!(v.iter().any(|t| t.amount() == m(-11)));
 }
 
 #[test]
@@ -570,16 +599,13 @@ fn transaction_to_string_is_still_the_buggy_placeholder() {
 
 #[test]
 fn transaction_v2_wire_format() {
-    let t = Transaction::cataloged(
-        "legacy:v1:abc".into(),
-        date(2023, 1, 5),
-        "Store".into(),
-        m(-1000),
-    );
+    // Phase 2b wire shape: internally tagged by "type"; bank records carry
+    // date/description/amount_minor/note/allocations at the same level.
+    let t = tx(2023, 1, 5, "Store", -1000);
     let s = serde_json::to_string(&t).unwrap();
     assert_eq!(
         s,
-        r#"{"date":"2023-01-05","desc":"Store","amount_minor":-1000,"id":"legacy:v1:abc"}"#
+        r#"{"type":"bank","date":"2023-01-05","description":"Store","amount_minor":-1000,"note":null,"allocations":{}}"#
     );
     let back: Transaction = serde_json::from_str(&s).unwrap();
     assert_eq!(back, t);
@@ -589,18 +615,26 @@ fn transaction_v2_wire_format() {
 fn transaction_deserialization_rejects_malformed_records() {
     // amount_minor must be a bare integer (no floats, no strings).
     assert!(serde_json::from_str::<Transaction>(
-        r#"{"date":"2023-01-05","desc":"S","amount_minor":-10.5,"id":""}"#
+        r#"{"type":"bank","date":"2023-01-05","description":"S","amount_minor":-10.5,"note":null,"allocations":{}}"#
     )
     .is_err());
     assert!(serde_json::from_str::<Transaction>(
-        r#"{"date":"2023-01-05","desc":"S","amount_minor":"-1000","id":""}"#
+        r#"{"type":"bank","date":"2023-01-05","description":"S","amount_minor":"-1000","note":null,"allocations":{}}"#
     )
     .is_err());
-    // Missing fields.
-    assert!(serde_json::from_str::<Transaction>(r#"{"date":"2023-01-05","desc":"S"}"#).is_err());
+    // Missing required fields.
+    assert!(serde_json::from_str::<Transaction>(
+        r#"{"type":"bank","date":"2023-01-05","description":"S"}"#
+    )
+    .is_err());
     // Bad date format.
     assert!(serde_json::from_str::<Transaction>(
-        r#"{"date":"13/45/2023","desc":"S","amount_minor":-1000,"id":""}"#
+        r#"{"type":"bank","date":"13/45/2023","description":"S","amount_minor":-1000,"note":null,"allocations":{}}"#
+    )
+    .is_err());
+    // Unknown variant tag.
+    assert!(serde_json::from_str::<Transaction>(
+        r#"{"type":"mystery","date":"2023-01-05","description":"S","amount_minor":-1000}"#
     )
     .is_err());
 }
@@ -677,25 +711,28 @@ fn assign_even_split_creates_one_canonical_record_with_shares() {
         "both envelopes reference the same canonical record"
     );
 
-    // Allocations are the shares, not the full amount.
-    let alloc = g.allocations.last().unwrap();
-    assert_eq!(alloc.transaction_id, new_id);
-    assert_eq!(alloc.amount, m(1500));
-    assert_eq!(gas.allocations.last().unwrap().amount, m(1500));
+    // Allocations live on the transaction side and are the shares, not the
+    // full amount.
+    let rec = acc
+        .get_portfolio()
+        .view_transactions()
+        .get(&new_id)
+        .unwrap();
+    let allocs = match rec {
+        Transaction::Bank(b) => &b.allocations,
+        _ => panic!("expected a bank record"),
+    };
+    assert_eq!(allocs[&env_id(&acc, "Groceries")].amount, m(1500));
+    assert_eq!(allocs[&env_id(&acc, "Gas + Tolls")].amount, m(1500));
 
     // Derived totals: holdings include the new shares; budgets untouched.
     assert_eq!(acc.get_portfolio().view_holdings(), m(103732 + 3000));
     assert_eq!(acc.get_portfolio().view_budgeted(), m(75000));
 
-    // The canonical record itself carries the full amount and an id.
-    let rec = acc
-        .get_portfolio()
-        .view_transactions()
-        .iter()
-        .find(|t| t.id == new_id)
-        .unwrap();
-    assert_eq!(rec.amount, m(3000));
-    assert!(!rec.id.is_empty());
+    // The canonical record itself carries the full amount and is keyed by
+    // its fingerprint.
+    assert_eq!(rec.amount(), m(3000));
+    assert_eq!(new_id, rec.fingerprint_id());
     let _ = fs::remove_file(&dst);
 }
 
@@ -775,8 +812,7 @@ fn assign_routes_ignore_name_to_the_ignore_bucket() {
     assert!(!acc
         .get_portfolio()
         .view_vopes()
-        .iter()
-        .any(|v| v.id == app::vope::IGNORE_BUCKET_ID));
+        .contains_key(app::vope::IGNORE_BUCKET_ID));
 
     // Canonical record catalogued exactly once.
     assert_eq!(acc.get_portfolio().view_transactions().len(), 12);
@@ -981,20 +1017,26 @@ fn get_vope_history_resolves_references_from_canonical_records() {
     let (acc, dst) = migrated_account("hist_1");
     let hist = acc.get_portfolio().get_vope_history("Groceries").unwrap();
     assert_eq!(hist.len(), 4);
-    assert_eq!(hist[0], tx(2023, 1, 5, "Fixture Market", -4210));
+    // History records are the canonical records (including their
+    // transaction-side allocations), so compare by content accessors.
+    assert_eq!(hist[0].date(), date(2023, 1, 5));
+    assert_eq!(hist[0].description(), "Fixture Market");
+    assert_eq!(hist[0].amount(), m(-4210));
 
     // The split appears in both histories, referencing the same record.
-    let split = tx(2023, 1, 12, "Split Vendor Co", -3000);
-    assert!(acc
-        .get_portfolio()
-        .get_vope_history("Groceries")
-        .unwrap()
-        .contains(&split));
-    assert!(acc
-        .get_portfolio()
-        .get_vope_history("Gas + Tolls")
-        .unwrap()
-        .contains(&split));
+    let in_history = |name: &str| -> bool {
+        acc.get_portfolio()
+            .get_vope_history(name)
+            .unwrap()
+            .iter()
+            .any(|t| {
+                t.date() == date(2023, 1, 12)
+                    && t.description() == "Split Vendor Co"
+                    && t.amount() == m(-3000)
+            })
+    };
+    assert!(in_history("Groceries"));
+    assert!(in_history("Gas + Tolls"));
     let _ = fs::remove_file(&dst);
 }
 
@@ -1061,17 +1103,16 @@ fn migrated_account_has_exactly_one_ignore_bucket() {
     assert!(!acc
         .get_portfolio()
         .view_vopes()
-        .iter()
-        .any(|v| v.id == "system:ignore"));
+        .contains_key("system:ignore"));
 
     // Its 3 fixture transactions survived, each referencing a canonical record.
     assert_eq!(ignore.transaction_ids.len(), 3);
     for id in &ignore.transaction_ids {
-        assert!(acc
-            .get_portfolio()
-            .view_transactions()
-            .iter()
-            .any(|t| &t.id == id));
+        assert!(
+            acc.get_portfolio().view_transactions().contains_key(id),
+            "dangling ignore reference {:?}",
+            id
+        );
     }
     let _ = fs::remove_file(&dst);
 }
@@ -1167,12 +1208,21 @@ fn migration_preserves_the_fixture_completely() {
     assert!(vope(&acc, "Groceries").actual_amount.is_negative());
     assert!(vope(&acc, "Gas + Tolls").actual_amount.is_negative());
 
-    // Stable namespaced ids for envelopes and canonical records.
-    for v in acc.get_portfolio().view_vopes() {
-        assert!(v.id.starts_with("vope:v1:"), "envelope id {:?}", v.id);
-    }
-    for t in acc.get_portfolio().view_transactions() {
-        assert!(t.id.starts_with("legacy:v1:"), "tx id {:?}", t.id);
+    // Phase 2b ids: envelope ids are slugs of the names; canonical records
+    // are keyed by their bank fingerprint.
+    let env_ids: Vec<&str> = acc
+        .get_portfolio()
+        .view_vopes()
+        .keys()
+        .map(|s| s.as_str())
+        .collect();
+    assert_eq!(
+        env_ids,
+        vec!["groceries", "gas_tolls", "zero_budget", "savings"]
+    );
+    for id in acc.get_portfolio().view_transactions().keys() {
+        assert!(id.starts_with("bank:v1:"), "tx id {:?}", id);
+        assert_eq!(id.len(), "bank:v1:".len() + 64);
     }
     let _ = fs::remove_file(&dst);
 }
@@ -1277,15 +1327,9 @@ fn migration_merges_within_bucket_duplicates() {
     assert_eq!(report.split_transaction_count, 0);
 
     let acc = Account::open(dst.clone()).unwrap();
-    let a = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "A")
-        .unwrap();
+    let a = vope(&acc, "A");
     assert_eq!(a.transaction_ids.len(), 1);
-    assert_eq!(a.allocations.len(), 1);
-    assert_eq!(a.allocations[0].amount, m(-500));
+    assert_eq!(allocation_of(&acc, "A", &a.transaction_ids[0]), m(-500));
     assert_eq!(
         a.actual_amount,
         m(-500),
@@ -1328,26 +1372,16 @@ fn migration_treats_cross_bucket_duplicates_as_splits() {
     assert_eq!(report.allocation_discrepancy_count, 0);
 
     let acc = Account::open(dst.clone()).unwrap();
-    let a = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "A")
-        .unwrap();
-    let b = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "B")
-        .unwrap();
+    let a = vope(&acc, "A");
+    let b = vope(&acc, "B");
     assert_eq!(a.transaction_ids.len(), 1);
     assert_eq!(b.transaction_ids.len(), 1);
     assert_eq!(
         a.transaction_ids[0], b.transaction_ids[0],
         "same canonical record"
     );
-    assert_eq!(a.allocations[0].amount, m(-250));
-    assert_eq!(b.allocations[0].amount, m(-250));
+    assert_eq!(allocation_of(&acc, "A", &a.transaction_ids[0]), m(-250));
+    assert_eq!(allocation_of(&acc, "B", &b.transaction_ids[0]), m(-250));
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&dst);
 }
@@ -1376,12 +1410,7 @@ fn migration_routes_duplicate_between_envelope_and_ignore() {
     assert_eq!(report.ignore_transaction_count, 1);
 
     let acc = Account::open(dst.clone()).unwrap();
-    let a = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "A")
-        .unwrap();
+    let a = vope(&acc, "A");
     assert_eq!(a.transaction_ids.len(), 1);
     let ignore = acc.get_portfolio().view_ignore();
     assert_eq!(ignore.transaction_ids.len(), 1);
@@ -1424,29 +1453,22 @@ fn migration_reports_indivisible_split_discrepancy_without_altering_balances() {
     );
 
     let acc = Account::open(dst.clone()).unwrap();
-    let a = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "A")
-        .unwrap();
-    let b = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "B")
-        .unwrap();
-    assert_eq!(a.allocations[0].amount, m(0), "no invented amount");
-    assert_eq!(b.allocations[0].amount, m(0));
+    let a = vope(&acc, "A");
+    let b = vope(&acc, "B");
+    assert_eq!(
+        allocation_of(&acc, "A", &a.transaction_ids[0]),
+        m(0),
+        "no invented amount"
+    );
+    assert_eq!(allocation_of(&acc, "B", &b.transaction_ids[0]), m(0));
     assert_eq!(a.actual_amount, m(0), "balance untouched");
     // The canonical record keeps the original amount.
     let rec = acc
         .get_portfolio()
         .view_transactions()
-        .iter()
-        .find(|t| t.id == a.transaction_ids[0])
+        .get(&a.transaction_ids[0])
         .unwrap();
-    assert_eq!(rec.amount, m(1));
+    assert_eq!(rec.amount(), m(1));
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&dst);
 }
@@ -1481,12 +1503,7 @@ fn migration_counts_unmigratable_records() {
         report.warnings
     );
     let acc = Account::open(dst.clone()).unwrap();
-    let a = acc
-        .get_portfolio()
-        .view_vopes()
-        .iter()
-        .find(|v| v.name == "A")
-        .unwrap();
+    let a = vope(&acc, "A");
     assert_eq!(a.transaction_ids.len(), 1);
     assert_eq!(a.actual_amount, m(-500));
     let _ = fs::remove_file(&src);
@@ -1514,10 +1531,13 @@ fn migration_preserves_envelope_names_verbatim_including_typos() {
     let names: Vec<String> = acc
         .get_portfolio()
         .view_vopes()
-        .iter()
+        .values()
         .map(|v| v.name.clone())
         .collect();
     assert!(names.contains(&"Mortgate".to_string()));
+    // The id is the slug of the (typo'd) name — ids are namespaced, names
+    // are verbatim.
+    assert!(acc.get_portfolio().view_vopes().contains_key("mortgate"));
     assert_eq!(vope(&acc, "Mortgate").budget, m(120000));
     assert_eq!(vope(&acc, "Mortgate").actual_amount, m(-34025));
     let _ = fs::remove_file(&src);
@@ -1526,9 +1546,10 @@ fn migration_preserves_envelope_names_verbatim_including_typos() {
 
 #[test]
 fn migration_ids_are_deterministic_across_runs() {
-    // Stable ids must not depend on run, platform, or hash seed (FNV-1a over
-    // content + position). Two migrations of identical content must produce
-    // identical ids.
+    // Stable ids must not depend on run, platform, or hash seed (transaction
+    // ids are SHA-256 fingerprints of the content; envelope ids are slugs of
+    // the names). Two migrations of identical content must produce identical
+    // ids.
     let src1 = temp_account_copy("migrate_det1");
     let src2 = temp_account_copy("migrate_det2");
     let dst1 = temp_dest("migrate_det1_out");
@@ -1542,14 +1563,14 @@ fn migration_ids_are_deterministic_across_runs() {
     let mut tx_ids1: Vec<&str> = a1
         .get_portfolio()
         .view_transactions()
-        .iter()
-        .map(|t| t.id.as_str())
+        .keys()
+        .map(|s| s.as_str())
         .collect();
     let mut tx_ids2: Vec<&str> = a2
         .get_portfolio()
         .view_transactions()
-        .iter()
-        .map(|t| t.id.as_str())
+        .keys()
+        .map(|s| s.as_str())
         .collect();
     tx_ids1.sort();
     tx_ids2.sort();
@@ -1558,14 +1579,14 @@ fn migration_ids_are_deterministic_across_runs() {
     let mut env_ids1: Vec<&str> = a1
         .get_portfolio()
         .view_vopes()
-        .iter()
-        .map(|v| v.id.as_str())
+        .keys()
+        .map(|s| s.as_str())
         .collect();
     let mut env_ids2: Vec<&str> = a2
         .get_portfolio()
         .view_vopes()
-        .iter()
-        .map(|v| v.id.as_str())
+        .keys()
+        .map(|s| s.as_str())
         .collect();
     env_ids1.sort();
     env_ids2.sort();
@@ -1595,16 +1616,42 @@ fn migrated_file_uses_integer_money_and_v2_structure() {
     let raw = fs::read_to_string(&dst).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["schema_version"], 2);
+    assert_eq!(v["name"], "Fixture Account");
+    assert_eq!(v["date"], "Today");
+    assert!(v["users"].is_object());
 
-    // Integer money keys on envelopes, canonical transactions, allocations.
-    assert!(v["port"]["envelopes"][0]["budget_minor"].is_i64());
-    assert!(v["port"]["envelopes"][0]["actual_amount_minor"].is_i64());
-    assert!(v["port"]["transactions"][0]["amount_minor"].is_i64());
-    assert!(v["port"]["transactions"][0]["id"].is_string());
-    assert_eq!(v["port"]["ignore"]["id"], "system:ignore");
-    let env0 = &v["port"]["envelopes"][0];
-    assert!(env0["allocations"][0]["amount_minor"].is_i64());
-    assert!(env0["transaction_ids"].is_array());
+    // Phase 2b wire shape: the portfolio is flattened at the top level.
+    assert!(v["envelopes"].is_object());
+    assert!(v["transactions"].is_object());
+    assert_eq!(v["ignore"]["id"], "system:ignore");
+    assert!(v["pending_transaction_ids"].is_array());
+    assert!(v["undo_stack"].is_array());
+    assert!(v["port"].is_null(), "no nested port object");
+
+    // Integer money keys on envelopes; envelopes carry no allocations.
+    let env = &v["envelopes"]["groceries"];
+    assert!(env["budget_minor"].is_i64());
+    assert!(env["actual_amount_minor"].is_i64());
+    assert!(env["transaction_ids"].is_array());
+    assert!(env["allocations"].is_null());
+
+    // Canonical records are tagged bank transactions with transaction-side
+    // allocations keyed by envelope id.
+    let rec = v["transactions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(rec["type"], "bank");
+    assert!(rec["amount_minor"].is_i64());
+    assert!(rec["note"].is_null());
+    assert!(rec["allocations"].is_object());
+    for a in rec["allocations"].as_object().unwrap().values() {
+        assert!(a["amount_minor"].is_i64());
+        assert!(a["assigned_by"].is_null());
+        assert!(a["assigned_at"].is_null());
+    }
 
     // No legacy float money anywhere, and no pipe-delimited strings.
     assert!(
@@ -1644,7 +1691,7 @@ fn migrated_account_reopens_clean_and_balance_diffs_are_diagnostic_only() {
 #[test]
 fn validation_blocks_dangling_transaction_reference() {
     let p = mutated_migrated_json("val_dangling", |v| {
-        v["port"]["transactions"] = serde_json::json!([]);
+        v["transactions"] = serde_json::json!({});
     });
     match Account::open(p).unwrap_err() {
         AccountError::InvalidAccount { issues, .. } => {
@@ -1662,9 +1709,11 @@ fn validation_blocks_dangling_transaction_reference() {
 
 #[test]
 fn validation_blocks_duplicate_canonical_transactions() {
+    // The same bank record stored under a second (non-fingerprint) key.
     let p = mutated_migrated_json("val_dup", |v| {
-        let txs = v["port"]["transactions"].as_array().unwrap().clone();
-        v["port"]["transactions"] = serde_json::json!([txs[0].clone(), txs[0].clone()]);
+        let txs = v["transactions"].as_object().unwrap().clone();
+        let (k, rec) = txs.iter().next().unwrap();
+        v["transactions"][format!("dup:{}", k)] = rec.clone();
     });
     match Account::open(p).unwrap_err() {
         AccountError::InvalidAccount { issues, .. } => {
@@ -1683,7 +1732,14 @@ fn validation_blocks_duplicate_canonical_transactions() {
 #[test]
 fn validation_blocks_empty_transaction_id() {
     let p = mutated_migrated_json("val_emptyid", |v| {
-        v["port"]["transactions"][0]["id"] = serde_json::json!("");
+        let rec = v["transactions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        v["transactions"][""] = rec;
     });
     match Account::open(p).unwrap_err() {
         AccountError::InvalidAccount { issues, .. } => {
@@ -1699,13 +1755,12 @@ fn validation_blocks_empty_transaction_id() {
 
 #[test]
 fn validation_blocks_ignore_bucket_among_envelopes() {
-    // The Ignore bucket must never appear inside the envelope list.
+    // The Ignore bucket must never appear inside the envelopes map.
     let p = mutated_migrated_json("val_ignore_env", |v| {
-        let env = serde_json::json!({
-            "id": "system:ignore", "name": "Evil", "budget_minor": 0,
-            "actual_amount_minor": 0, "transaction_ids": [], "allocations": []
+        v["envelopes"]["system:ignore"] = serde_json::json!({
+            "name": "Evil", "budget_minor": 0,
+            "actual_amount_minor": 0, "transaction_ids": []
         });
-        v["port"]["envelopes"].as_array_mut().unwrap().push(env);
     });
     match Account::open(p).unwrap_err() {
         AccountError::InvalidAccount { issues, .. } => {
@@ -1724,7 +1779,12 @@ fn validation_blocks_ignore_bucket_among_envelopes() {
 #[test]
 fn validation_allocation_mismatch_is_a_warning_not_an_error() {
     let p = mutated_migrated_json("val_mismatch", |v| {
-        v["port"]["envelopes"][0]["allocations"][0]["amount_minor"] = serde_json::json!(999999);
+        let txs = v["transactions"].as_object_mut().unwrap();
+        let (_, rec) = txs
+            .iter_mut()
+            .find(|(_, r)| r["description"] == "Split Vendor Co")
+            .unwrap();
+        rec["allocations"]["groceries"]["amount_minor"] = serde_json::json!(999999);
     });
     // Loads fine: warnings never block. Note `is_clean()` only tracks
     // ERRORS — warnings do not make a report unclean.
@@ -1744,8 +1804,11 @@ fn validation_allocation_mismatch_is_a_warning_not_an_error() {
 
 #[test]
 fn validation_money_sanity_bound_is_a_warning() {
+    // NOTE: mutating a transaction's amount would also break its fingerprint
+    // key (a separate ERROR), so the sanity warning is exercised via an
+    // envelope budget instead — same code, no fingerprint side effects.
     let p = mutated_migrated_json("val_sanity", |v| {
-        v["port"]["transactions"][0]["amount_minor"] = serde_json::json!(2_000_000_000_000i64);
+        v["envelopes"]["groceries"]["budget_minor"] = serde_json::json!(2_000_000_000_000i64);
     });
     let acc = Account::open(p).unwrap();
     let report = validation::validate_account(&acc);
@@ -1796,19 +1859,22 @@ fn csv_parse_reads_dates_descriptions_and_amounts() {
     let path = csv_fixture("sample_import.csv");
     let list = app::transaction::parse_transactions(&path).unwrap();
     assert_eq!(list.len(), 4);
-    assert_eq!(list[0].date, date(2023, 1, 5));
-    assert_eq!(list[0].desc, "Fixture Market");
-    assert_eq!(list[0].amount, m(-4210));
-    assert_eq!(list[1].desc, "Fixture Fuel, Premium");
-    assert_eq!(list[1].amount, m(-5575));
-    assert_eq!(list[2].desc, "Paycheck Direct Deposit");
-    assert_eq!(list[2].amount, m(125000));
+    assert_eq!(list[0].date(), date(2023, 1, 5));
+    assert_eq!(list[0].description(), "Fixture Market");
+    assert_eq!(list[0].amount(), m(-4210));
+    assert_eq!(list[1].description(), "Fixture Fuel, Premium");
+    assert_eq!(list[1].amount(), m(-5575));
+    assert_eq!(list[2].description(), "Paycheck Direct Deposit");
+    assert_eq!(list[2].amount(), m(125000));
     // KNOWN-BUG (briefing B10): unparsable amounts silently become $0.00.
     // Pinned intentionally; the fix belongs to Phase 3 (import workflow).
-    assert_eq!(list[3].desc, "Bad Amount Row");
-    assert_eq!(list[3].amount, m(0));
-    // Parsed records have empty ids until catalogued.
-    assert!(list.iter().all(|t| t.id.is_empty()));
+    assert_eq!(list[3].description(), "Bad Amount Row");
+    assert_eq!(list[3].amount(), m(0));
+    // Parsed records are unallocated bank records; their map key (the
+    // fingerprint) is attached when they are catalogued.
+    assert!(list
+        .iter()
+        .all(|t| matches!(t, Transaction::Bank(b) if b.allocations.is_empty())));
 }
 
 #[test]
@@ -1837,7 +1903,11 @@ fn csv_parsed_transactions_survive_assignment_roundtrip() {
         .unwrap();
     let hist = acc.get_portfolio().get_vope_history("Groceries").unwrap();
     assert_eq!(hist.len(), 5);
-    assert!(hist.contains(&tx(2023, 3, 10, "Brand New Store", -1234)));
+    assert!(hist.iter().any(|t| {
+        t.date() == date(2023, 3, 10)
+            && t.description() == "Brand New Store"
+            && t.amount() == m(-1234)
+    }));
     let _ = fs::remove_file(&dst);
 }
 
@@ -1892,7 +1962,8 @@ fn save_writes_to_current_path() {
     acc.get_portfolio_mut().add_vope("Rent", m(100000)).unwrap();
     acc.save().expect("save to the current path must succeed");
 
-    let on_disk: Account = serde_json::from_str(&fs::read_to_string(&dst).unwrap()).unwrap();
+    // `path` is runtime-only (serde-skipped), so reopen through open().
+    let on_disk = Account::open(dst.clone()).unwrap();
     assert_eq!(on_disk.get_portfolio().view_vopes().len(), 5);
     assert_eq!(on_disk.get_path(), dst.as_path());
     // v2 wire: integer money, no floats.
@@ -2070,7 +2141,7 @@ fn reopened_saved_account_preserves_all_data() {
     assert_eq!(rp.view_holdings(), acc.get_portfolio().view_holdings());
     let g = rp
         .view_vopes()
-        .iter()
+        .values()
         .find(|v| v.name == "Groceries")
         .unwrap();
     assert_eq!(g.actual_amount, m(-9854 - 4250));
@@ -2080,6 +2151,8 @@ fn reopened_saved_account_preserves_all_data() {
         .get_portfolio()
         .get_vope_history("Groceries")
         .unwrap();
-    assert!(hist.contains(&tx(2023, 7, 1, "Reopen Check", -4250)));
+    assert!(hist.iter().any(|t| {
+        t.date() == date(2023, 7, 1) && t.description() == "Reopen Check" && t.amount() == m(-4250)
+    }));
     let _ = fs::remove_file(&dst);
 }

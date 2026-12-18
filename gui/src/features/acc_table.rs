@@ -1,12 +1,12 @@
-use app::vope;
+use app::envelope;
 use eframe::egui;
 
 pub struct VertAccDisp {
-    accounts: Vec<vope::Vope>,
+    accounts: Vec<envelope::Envelope>,
 }
 
 impl VertAccDisp {
-    pub fn new(accounts: Vec<vope::Vope>) -> Self {
+    pub fn new(accounts: Vec<envelope::Envelope>) -> Self {
         Self { accounts }
     }
 

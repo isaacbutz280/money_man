@@ -33,9 +33,9 @@ impl egui::Widget for VopeHist {
                 ui.end_row();
 
                 for v in self.account.iter() {
-                    ui.label(v.date.to_string());
-                    ui.label(&v.desc);
-                    ui.label(v.amount.to_string());
+                    ui.label(v.date().to_string());
+                    ui.label(v.description());
+                    ui.label(v.amount().to_string());
 
                     ui.end_row();
                 }

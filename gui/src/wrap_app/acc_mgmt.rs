@@ -102,7 +102,9 @@ impl AccMgmt {
                     });
                     scroll_ui.separator();
 
-                    scroll_ui.add(acc_table::VertAccDisp::new(p.view_vopes().clone()));
+                    scroll_ui.add(acc_table::VertAccDisp::new(
+                        p.view_vopes().values().cloned().collect(),
+                    ));
                 });
 
                 ui.separator();

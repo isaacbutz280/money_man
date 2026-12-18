@@ -1,24 +1,16 @@
-//! Envelope ("Vope") definitions for schema v2.
+//! Ignore-bucket ("Vope") definitions for schema v2.
 //!
-//! An envelope has:
+//! Ordinary envelopes live in [`crate::envelope::Envelope`] (the flat
+//! `envelopes` map). The `Vope` type below is the **special Ignore bucket**:
+//! it keeps the Phase 2 shape — a stable reserved `id`, `name`, persisted
+//! `budget`/`actual_amount`, `transaction_ids` (reference order) and
+//! `allocations` (positionally parallel to `transaction_ids`) — because the
+//! Ignore bucket is not part of the envelopes map and never migrates to the
+//! transaction-side allocation model.
 //!
-//! * a **stable id** (`id`) that is independent of its display name, so
-//!   renaming an envelope never breaks references,
-//! * its display `name` (typos and all — the migration preserves names
-//!   verbatim, e.g. `"Mortgate"`),
-//! * a persisted `budget` and persisted `actual_amount` (both exact minor
-//!   units; actual balances are persisted, never recomputed at startup),
-//! * `transaction_ids`: references into the portfolio's canonical transaction
-//!   collection (one entry per referenced transaction, in reference order),
-//! * `allocations`: the per-envelope share of each referenced transaction,
-//!   positionally parallel to `transaction_ids`.
-//!
-//! A split across N envelopes is therefore **one** canonical transaction plus
-//! **N** allocations; envelope transaction records are never cloned.
-//!
-//! The special Ignore bucket is a `Vope` with id [`IGNORE_BUCKET_ID`] and name
-//! `Ignore`. It is not an ordinary envelope: it is stored in a dedicated
-//! `ignore` slot of the portfolio and is excluded from holdings/budget sums.
+//! The Ignore bucket has id [`IGNORE_BUCKET_ID`] and name `Ignore`. It is not
+//! an ordinary envelope: it is stored in a dedicated `ignore` slot of the
+//! portfolio and is excluded from holdings/budget sums.
 
 use crate::money::Money;
 use serde::{Deserialize, Serialize};
@@ -48,7 +40,7 @@ pub struct Allocation {
     pub amount: Money,
 }
 
-/// A budgeting envelope ("Vope").
+/// The special Ignore bucket (Phase 2 shape; see module docs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vope {
     /// Stable, name-independent identifier.
@@ -73,7 +65,7 @@ pub struct Vope {
 }
 
 impl Vope {
-    /// Builds a new empty envelope with the given stable id, name and budget.
+    /// Builds a new empty bucket with the given stable id, name and budget.
     pub fn new(id: String, name: String, budget: Money) -> Vope {
         Vope {
             id,
@@ -83,13 +75,6 @@ impl Vope {
             transaction_ids: Vec::new(),
             allocations: Vec::new(),
         }
-    }
-
-    /// Sets the persisted actual balance (crate-internal; used by migration
-    /// to restore legacy balances verbatim).
-    pub(crate) fn with_actual(mut self, actual: Money) -> Vope {
-        self.actual_amount = actual;
-        self
     }
 
     /// Builds the special Ignore bucket: reserved id, canonical user-facing

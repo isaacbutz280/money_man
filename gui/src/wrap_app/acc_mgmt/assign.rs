@@ -158,19 +158,19 @@ impl Assign {
                 ui.separator();
 
                 ui.label(match &self.act_t {
-                    Some(t) => t.date.to_string(),
+                    Some(t) => t.date().to_string(),
                     None => "".to_string(),
                 });
                 ui.separator();
 
                 ui.label(match &self.act_t {
-                    Some(t) => t.desc.to_string(),
+                    Some(t) => t.description().to_string(),
                     None => "".to_string(),
                 });
                 ui.separator();
 
                 ui.label(match &self.act_t {
-                    Some(t) => t.amount.to_string(),
+                    Some(t) => t.amount().to_string(),
                     None => "".to_string(),
                 });
                 ui.separator();
@@ -183,7 +183,7 @@ impl Assign {
             let min_width = ui.available_width() / (len as f32).sqrt().ceil();
 
             ui.horizontal_wrapped(|ui| {
-                for v in acc.get_portfolio().view_vopes().iter() {
+                for v in acc.get_portfolio().view_vopes().values() {
                     let (b, _) = self.vope_list.get_mut(&v.name).unwrap();
                     let color = if *b {
                         egui::Color32::DARK_GREEN
@@ -222,7 +222,7 @@ impl super::AccDisp for Assign {
         acc: &mut Box<app::Account>,
     ) {
         // If any new vopes, add them in
-        for v in acc.get_portfolio().view_vopes() {
+        for v in acc.get_portfolio().view_vopes().values() {
             if !self.vope_list.contains_key(&v.name) {
                 self.vope_list
                     .insert(v.name.clone(), (false, v.budget.as_f32()));

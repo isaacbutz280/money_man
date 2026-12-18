@@ -10,9 +10,11 @@
 //! 4. Convert money: legacy floats → exact minor units (documented rounding
 //!    policy; un-representable values abort the migration).
 //! 5. Generate canonical transactions: parse every legacy pipe string, group
-//!    identical date+description+amount records (duplicates merged, allocations
-//!    preserved in every referencing bucket).
-//! 6. Rebuild envelope references: transaction ids + positional allocations.
+//!    identical date+description+amount records (duplicates merged, keyed by
+//!    their [`crate::fingerprint`] id; allocations preserved in every
+//!    referencing bucket).
+//! 6. Rebuild envelope references: transaction ids (sorted by `(date, id)`) +
+//!    transaction-side allocations.
 //! 7. Validate invariants ([`crate::validation::validate_account`]); structural
 //!    errors abort before anything is written.
 //! 8. Generate the migration report (structured, serializable, displayable).
@@ -32,34 +34,44 @@
 //! # Duplicate merging
 //!
 //! Legacy records with identical date + description + amount are merged into
-//! one canonical record with a namespaced id `legacy:v1:<stable-hash>`. Every
-//! bucket that referenced a copy keeps a reference + allocation. Within-bucket
-//! duplicate copies are counted as merges; cross-bucket identical strings are
-//! treated as splits (one record, one allocation per distinct bucket). The
-//! per-bucket share is the amount divided evenly (truncated toward zero); any
-//! leftover minor units are reported as an allocation discrepancy — never
-//! silently absorbed, and never used to alter balances.
+//! one canonical record keyed by its bank fingerprint id
+//! (`bank:v1:<sha256>`, see [`crate::fingerprint`]). Every bucket that
+//! referenced a copy keeps a reference + allocation. Within-bucket duplicate
+//! copies are counted as merges; cross-bucket identical strings are treated as
+//! splits (one record, one allocation per distinct bucket). The per-bucket
+//! share is the amount divided evenly (truncated toward zero); any leftover
+//! minor units are reported as an allocation discrepancy — never silently
+//! absorbed, and never used to alter balances.
+//!
+//! Envelope ids are slugs of the legacy names (lowercase, non-alphanumerics →
+//! `_`, runs collapsed, trimmed; collisions get `_2`, `_3`, ...). They are
+//! stable across later renames.
 //!
 //! # What is NOT done
 //!
 //! * No auto-migration on startup (explicit call only).
-//! * No new transfer records; transfers are not part of legacy files.
-//! * No bank fingerprints (Phase 3), no pending-import queue (Phase 3).
+//! * No new transfer records; transfers are not part of legacy files (the
+//!   `envelope_transfer` variant stays empty).
+//! * No pending-import queue (Phase 3); `pending_transaction_ids` and
+//!   `undo_stack` are always empty after migration.
 //! * Balances are copied verbatim; they are never recomputed or "forced" to
 //!   match allocations.
 
 use crate::{
+    envelope::{self, Envelope},
+    fingerprint,
     legacy::{parse_legacy_transaction, LegacyAccount},
     money::{Money, MoneyError},
     portfolio::IGNORE_BUCKET_NAME,
-    transaction::Transaction,
+    transaction::{BankTransaction, EnvelopeAllocation, Transaction},
     validation::validate_account,
     vope::Vope,
     Account, SCHEMA_VERSION,
 };
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     error, fmt, fs,
     path::{Path, PathBuf},
 };
@@ -333,10 +345,10 @@ enum BucketRef {
 }
 
 /// Which legacy bucket a string came from (for diagnostics).
-fn bucket_label(bucket: &BucketRef, envelopes: &[Vope]) -> String {
+fn bucket_label(bucket: &BucketRef, envelopes: &IndexMap<String, Envelope>) -> String {
     match bucket {
-        BucketRef::Envelope(i) => match envelopes.get(*i) {
-            Some(v) => format!("envelope {:?}", v.name),
+        BucketRef::Envelope(i) => match envelopes.get_index(*i) {
+            Some((_, v)) => format!("envelope {:?}", v.name),
             None => format!("envelope #{}", i),
         },
         BucketRef::Ignore => "ignore bucket".to_string(),
@@ -349,7 +361,7 @@ fn bucket_label(bucket: &BucketRef, envelopes: &[Vope]) -> String {
 fn collect_transactions(
     bucket: BucketRef,
     strings: &[String],
-    envelopes: &[Vope],
+    envelopes: &IndexMap<String, Envelope>,
     groups: &mut Vec<TxGroup>,
     group_index: &mut HashMap<(chrono::NaiveDate, String, i64), usize>,
     unmigratable: &mut Vec<(String, String)>,
@@ -395,19 +407,6 @@ fn collect_transactions(
             }
         }
     }
-}
-
-/// FNV-1a 64-bit hash — deterministic across runs/platforms (unlike the
-/// default SipHash), used for stable `legacy:v1:<hash>` ids.
-fn stable_hash64(input: &str) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = FNV_OFFSET_BASIS;
-    for b in input.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
 }
 
 /// Converts a legacy float amount to minor units, mapping failures to a
@@ -459,20 +458,19 @@ pub fn migrate_legacy_file(
     let mut warnings: Vec<String> = Vec::new();
 
     // -- Steps 3-6: build the v2 account in memory -------------------------
-    let mut envelopes: Vec<Vope> = Vec::new();
-    let mut used_envelope_ids: HashMap<String, usize> = HashMap::new();
+    let mut envelopes: IndexMap<String, Envelope> = IndexMap::new();
+    let mut used_envelope_ids: HashSet<String> = HashSet::new();
 
-    for (pos, legacy_vope) in legacy.port.envelopes.iter().enumerate() {
+    for legacy_vope in legacy.port.envelopes.iter() {
         let budget = convert_legacy_amount(&legacy_vope.name, legacy_vope.budget.amount)?;
         let actual = convert_legacy_amount(&legacy_vope.name, legacy_vope.actual_amount.amount)?;
-        let id = unique_envelope_id(
-            &legacy_vope.name,
-            budget,
-            actual,
-            pos,
-            &mut used_envelope_ids,
+        // Slug of the legacy name; collisions get `_2`, `_3`, ... in file
+        // order. The id is stable across later renames.
+        let id = envelope::unique_slug_id(&legacy_vope.name, &mut used_envelope_ids);
+        envelopes.insert(
+            id,
+            Envelope::new(legacy_vope.name.clone(), budget).with_actual(actual),
         );
-        envelopes.push(Vope::new(id, legacy_vope.name.clone(), budget).with_actual(actual));
     }
 
     // Ignore bucket: recognized spellings normalize to the canonical name;
@@ -533,8 +531,7 @@ pub fn migrate_legacy_file(
     );
 
     // -- Step 5: canonical records + allocations ---------------------------
-    let mut canonical: Vec<Transaction> = Vec::with_capacity(groups.len());
-    let mut used_tx_ids: HashMap<String, usize> = HashMap::new();
+    let mut canonical: BTreeMap<String, Transaction> = BTreeMap::new();
     let mut duplicate_copies_merged = 0usize;
     let mut within_bucket_duplicate_merges = 0usize;
     let mut allocation_discrepancy_count = 0usize;
@@ -542,18 +539,10 @@ pub fn migrate_legacy_file(
     let mut total_allocated = 0i64;
 
     for g in &groups {
-        // Stable namespaced id: legacy:v1:<fnv1a hash>, collision-suffixed.
-        let base = format!(
-            "legacy:v1:{:016x}",
-            stable_hash64(&format!("{}|{}|{}", g.date, g.desc, g.amount.minor_units()))
-        );
-        let suffix = used_tx_ids.entry(base.clone()).or_insert(0);
-        *suffix += 1;
-        let id = if *suffix == 1 {
-            base
-        } else {
-            format!("{}-{}", base, suffix)
-        };
+        // Fingerprint id: derived from the record content, so identical
+        // records can never collide (they are the same group) and distinct
+        // records never share a key.
+        let id = fingerprint::transaction_id(g.date, &g.desc, g.amount);
 
         duplicate_copies_merged += g.occurrences - 1;
         within_bucket_duplicate_merges += g.within_bucket_extra;
@@ -579,21 +568,54 @@ pub fn migrate_legacy_file(
             ));
         }
 
-        canonical.push(Transaction::cataloged(
+        canonical.insert(
             id.clone(),
-            g.date,
-            g.desc.clone(),
-            g.amount,
-        ));
+            Transaction::Bank(BankTransaction {
+                date: g.date,
+                description: g.desc.clone(),
+                amount: g.amount,
+                note: None,
+                allocations: BTreeMap::new(),
+            }),
+        );
 
         for bucket in &g.buckets {
             let alloc = Money::from_minor_units(share);
             total_allocated += share;
             match bucket {
-                BucketRef::Envelope(i) => envelopes[*i].push_allocation(id.clone(), alloc),
+                BucketRef::Envelope(i) => {
+                    let env_id = envelopes.get_index(*i).unwrap().0.clone();
+                    envelopes
+                        .get_mut(&env_id)
+                        .unwrap()
+                        .transaction_ids
+                        .push(id.clone());
+                    canonical
+                        .get_mut(&id)
+                        .unwrap()
+                        .bank_allocations_mut()
+                        .unwrap()
+                        .insert(
+                            env_id,
+                            EnvelopeAllocation {
+                                amount: alloc,
+                                assigned_by: None,
+                                assigned_at: None,
+                            },
+                        );
+                }
                 BucketRef::Ignore => ignore.push_allocation(id.clone(), alloc),
             }
         }
+    }
+
+    // Per-envelope transaction ids are sorted ascending by (date, id).
+    for (_, env) in envelopes.iter_mut() {
+        env.transaction_ids.sort_by(|a, b| {
+            let da = canonical.get(a).map(|t| t.date());
+            let db = canonical.get(b).map(|t| t.date());
+            da.cmp(&db).then_with(|| a.cmp(b))
+        });
     }
 
     // -- Step 3 (cont.): assemble the account ------------------------------
@@ -601,6 +623,7 @@ pub fn migrate_legacy_file(
     let port = crate::portfolio::Portfolio::assemble(envelopes, ignore, canonical);
     let account = Account::assemble(
         SCHEMA_VERSION,
+        BTreeMap::new(), // no users in migrated files
         port,
         legacy.name.clone(),
         legacy.date.clone(),
@@ -659,7 +682,7 @@ pub fn migrate_legacy_file(
         overdrawn_envelope_count: account
             .get_portfolio()
             .view_vopes()
-            .iter()
+            .values()
             .filter(|v| v.actual_amount.is_negative())
             .count(),
         unmigratable_record_count: unmigratable.len(),
@@ -698,37 +721,6 @@ pub fn migrate_legacy_file(
 
     // -- Step 13: return the report ----------------------------------------
     Ok(report)
-}
-
-/// Deterministic, collision-safe envelope id for a legacy envelope.
-///
-/// The hash input includes the envelope's position in the file, so envelopes
-/// with duplicate names still get distinct ids. Collisions (astronomically
-/// unlikely but possible) get a `-N` suffix in file order.
-fn unique_envelope_id(
-    name: &str,
-    budget: Money,
-    actual: Money,
-    position: usize,
-    used: &mut HashMap<String, usize>,
-) -> String {
-    let base = format!(
-        "vope:v1:{:016x}",
-        stable_hash64(&format!(
-            "{}|{}|{}|{}",
-            name,
-            budget.minor_units(),
-            actual.minor_units(),
-            position
-        ))
-    );
-    let count = used.entry(base.clone()).or_insert(0);
-    *count += 1;
-    if *count == 1 {
-        base
-    } else {
-        format!("{}-{}", base, count)
-    }
 }
 
 /// True when two paths resolve to the same existing file (or are lexically

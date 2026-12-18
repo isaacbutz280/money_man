@@ -8,15 +8,18 @@
 //!    loadable — surfaced in diagnostics/migration reports). Nothing is ever
 //!    auto-repaired; validation only reports.
 //!
-//! 2. [`validate_balances`] recomputes each envelope's actual balance from its
-//!    allocations and compares it to the persisted value. This is a
-//!    **diagnostic** function for migration verification and debugging — it is
-//!    *not* an error source, because legitimate accounts routinely have
-//!    persisted balances that differ from allocation sums (user adjustments,
-//!    transfers, legacy v1 state). The persisted balance is authoritative;
-//!    this function never changes anything.
+//! 2. [`validate_balances`] recomputes each envelope's actual balance from
+//!    the allocations stored on the canonical transactions and compares it to
+//!    the persisted value. This is a **diagnostic** function for migration
+//!    verification and debugging — it is *not* an error source, because
+//!    legitimate accounts routinely have persisted balances that differ from
+//!    allocation sums (user adjustments, transfers, legacy v1 state). The
+//!    persisted balance is authoritative; this function never changes
+//!    anything.
 
-use crate::{money::Money, portfolio::IGNORE_BUCKET_NAME, vope::IGNORE_BUCKET_ID, Account};
+use crate::{
+    money::Money, portfolio::IGNORE_BUCKET_NAME, transaction, vope::IGNORE_BUCKET_ID, Account,
+};
 use std::fmt;
 
 /// Severity of a [`ValidationIssue`].
@@ -128,6 +131,7 @@ pub fn validate_account(account: &Account) -> ValidationReport {
     let envelopes = port.view_vopes();
     let ignore = port.view_ignore();
     let canonical = port.view_transactions();
+    let users = account.get_users();
 
     // --- schema version -------------------------------------------------
     if account.schema_version() != crate::SCHEMA_VERSION {
@@ -163,15 +167,25 @@ pub fn validate_account(account: &Account) -> ValidationReport {
             ),
         );
     }
-    for v in envelopes {
-        if v.is_ignore_bucket() {
+    if envelopes.contains_key(IGNORE_BUCKET_ID) {
+        report.push(
+            Severity::Error,
+            "ignore_bucket_in_envelopes",
+            format!(
+                "the envelopes map carries the reserved ignore id {:?}",
+                IGNORE_BUCKET_ID
+            ),
+        );
+    }
+
+    // --- envelope keys & names ------------------------------------------
+    let mut seen_names: Vec<&str> = Vec::new();
+    for (id, v) in envelopes.iter() {
+        if id.is_empty() {
             report.push(
                 Severity::Error,
-                "ignore_bucket_in_envelopes",
-                format!(
-                    "envelope {:?} carries the reserved ignore id {:?}",
-                    v.name, IGNORE_BUCKET_ID
-                ),
+                "empty_envelope_id",
+                format!("envelope {:?} has an empty id", v.name),
             );
         }
         if v.name.eq_ignore_ascii_case(IGNORE_BUCKET_NAME) || v.name.eq_ignore_ascii_case("ignored")
@@ -184,27 +198,6 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                     v.name
                 ),
             );
-        }
-    }
-
-    // --- unique envelope ids / names ------------------------------------
-    let mut seen_ids: Vec<&str> = Vec::new();
-    let mut seen_names: Vec<&str> = Vec::new();
-    for v in envelopes {
-        if v.id.is_empty() {
-            report.push(
-                Severity::Error,
-                "empty_envelope_id",
-                format!("envelope {:?} has an empty id", v.name),
-            );
-        } else if seen_ids.contains(&v.id.as_str()) {
-            report.push(
-                Severity::Error,
-                "duplicate_envelope_id",
-                format!("envelope id {:?} is used by more than one envelope", v.id),
-            );
-        } else {
-            seen_ids.push(&v.id);
         }
         if let Some(prev) = seen_names
             .iter()
@@ -222,43 +215,103 @@ pub fn validate_account(account: &Account) -> ValidationReport {
         } else {
             seen_names.push(&v.name);
         }
+        if v.budget.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64
+            || v.actual_amount.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64
+        {
+            report.push(
+                Severity::Warning,
+                "money_out_of_sane_range",
+                format!(
+                    "envelope {:?} budget/actual exceeds the sanity bound",
+                    v.name
+                ),
+            );
+        }
     }
 
-    // --- canonical transaction collection -------------------------------
-    let mut seen_tx_ids: Vec<&str> = Vec::new();
-    for t in canonical {
-        if t.id.is_empty() {
+    // --- canonical transaction keys -------------------------------------
+    for (id, t) in canonical.iter() {
+        if id.is_empty() {
             report.push(
                 Severity::Error,
                 "empty_transaction_id",
                 format!("canonical transaction {:?} has an empty id", t),
             );
-        } else if seen_tx_ids.contains(&t.id.as_str()) {
+        }
+        // The map key must equal the recomputed fingerprint for bank records
+        // (transfers are keyed the same way; both derive from content).
+        let expected = t.fingerprint_id();
+        if *id != expected {
             report.push(
                 Severity::Error,
-                "duplicate_transaction_id",
+                "fingerprint_mismatch",
                 format!(
-                    "transaction id {:?} is used by more than one canonical record",
-                    t.id
+                    "transaction {:?} is stored under key {:?} but its fingerprint is {:?}",
+                    t, id, expected
                 ),
             );
-        } else {
-            seen_tx_ids.push(&t.id);
         }
-        if t.amount.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64 {
+        if t.amount().unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64 {
             report.push(
                 Severity::Warning,
                 "money_out_of_sane_range",
                 format!(
                     "transaction {:?} amount {} exceeds the sanity bound",
-                    t, t.amount
+                    t,
+                    t.amount()
                 ),
             );
         }
+        // Unknown user references (bank allocations + transfers).
+        match t {
+            transaction::Transaction::Bank(b) => {
+                for (env_id, alloc) in &b.allocations {
+                    if let Some(by) = &alloc.assigned_by {
+                        if !users.contains_key(by) {
+                            report.push(
+                                Severity::Error,
+                                "unknown_user",
+                                format!(
+                                    "transaction {:?} allocation for envelope {:?} was assigned by unknown user {:?}",
+                                    t, env_id, by
+                                ),
+                            );
+                        }
+                    }
+                    if alloc.amount.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64 {
+                        report.push(
+                            Severity::Warning,
+                            "money_out_of_sane_range",
+                            format!(
+                                "allocation of {:?} for envelope {:?} amount {} exceeds the sanity bound",
+                                t, env_id, alloc.amount
+                            ),
+                        );
+                    }
+                }
+            }
+            transaction::Transaction::EnvelopeTransfer(x) => {
+                if !users.contains_key(&x.performed_by) {
+                    report.push(
+                        Severity::Error,
+                        "unknown_user",
+                        format!(
+                            "transfer {:?} was performed by unknown user {:?}",
+                            t, x.performed_by
+                        ),
+                    );
+                }
+            }
+        }
     }
-    // Duplicate canonical content (same date+desc+amount stored twice).
-    for (i, a) in canonical.iter().enumerate() {
-        for b in &canonical[i + 1..] {
+
+    // Duplicate canonical content (same bank record stored under two keys).
+    let bank_records: Vec<&transaction::Transaction> = canonical
+        .values()
+        .filter(|t| matches!(t, transaction::Transaction::Bank(_)))
+        .collect();
+    for (i, a) in bank_records.iter().enumerate() {
+        for b in &bank_records[i + 1..] {
             if a == b {
                 report.push(
                     Severity::Error,
@@ -269,118 +322,159 @@ pub fn validate_account(account: &Account) -> ValidationReport {
         }
     }
 
-    // --- envelope references & allocations -------------------------------
-    for v in envelopes.iter().chain(std::iter::once(ignore)) {
-        if v.transaction_ids.len() != v.allocations.len() {
+    // --- pending queue ---------------------------------------------------
+    for id in port.view_pending_transaction_ids() {
+        if !canonical.contains_key(id) {
             report.push(
                 Severity::Error,
-                "allocation_reference_mismatch",
+                "missing_pending_transaction",
                 format!(
-                    "vope {:?} has {} transaction references but {} allocations",
-                    v.name,
-                    v.transaction_ids.len(),
-                    v.allocations.len()
+                    "pending transaction id {:?} is not in the canonical collection",
+                    id
                 ),
             );
-            continue;
         }
-        for (id, alloc) in v.transaction_ids.iter().zip(v.allocations.iter()) {
-            if !canonical.iter().any(|t| &t.id == id) {
+    }
+
+    // --- envelope indexes & transaction-side allocations -----------------
+    for (env_id, v) in envelopes.iter() {
+        for id in &v.transaction_ids {
+            match canonical.get(id) {
+                None => {
+                    report.push(
+                        Severity::Error,
+                        "dangling_transaction_reference",
+                        format!(
+                            "envelope {:?} references transaction id {:?}, which is not in the canonical collection",
+                            v.name, id
+                        ),
+                    );
+                }
+                Some(transaction::Transaction::Bank(b)) => {
+                    // Vice versa: the transaction must record this envelope.
+                    if !b.allocations.contains_key(env_id) {
+                        report.push(
+                            Severity::Error,
+                            "allocation_reference_mismatch",
+                            format!(
+                                "envelope {:?} references transaction {:?} but that transaction has no allocation for this envelope",
+                                v.name, id
+                            ),
+                        );
+                    }
+                }
+                Some(_) => {} // transfers are not indexed by envelopes
+            }
+        }
+    }
+    for (id, t) in canonical.iter() {
+        if let transaction::Transaction::Bank(b) = t {
+            for (env_id, alloc) in &b.allocations {
+                match envelopes.get(env_id) {
+                    None => {
+                        report.push(
+                            Severity::Error,
+                            "allocation_reference_mismatch",
+                            format!(
+                                "transaction {:?} has an allocation for unknown envelope {:?} (amount {})",
+                                t, env_id, alloc.amount
+                            ),
+                        );
+                    }
+                    Some(env) => {
+                        if !env.transaction_ids.contains(id) {
+                            report.push(
+                                Severity::Error,
+                                "allocation_reference_mismatch",
+                                format!(
+                                    "transaction {:?} allocates to envelope {:?} but that envelope does not reference this transaction",
+                                    t, env_id
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            // Allocations of each bank transaction should sum to its amount.
+            let allocated: Money = b
+                .allocations
+                .values()
+                .fold(Money::ZERO, |acc, a| acc + a.amount);
+            if b.allocations.is_empty() && !ignore.transaction_ids.contains(id) {
                 report.push(
-                    Severity::Error,
-                    "dangling_transaction_reference",
+                    Severity::Warning,
+                    "transaction_unallocated",
                     format!(
-                        "vope {:?} references transaction id {:?}, which is not in the canonical collection",
-                        v.name, id
+                        "canonical transaction {:?} is not referenced by any envelope",
+                        t
+                    ),
+                );
+            } else if !b.allocations.is_empty() && allocated != b.amount {
+                report.push(
+                    Severity::Warning,
+                    "allocation_sum_mismatch",
+                    format!(
+                        "canonical transaction {:?} amount {} but allocations sum to {} (diff {})",
+                        t,
+                        b.amount,
+                        allocated,
+                        b.amount - allocated
                     ),
                 );
             }
-            if &alloc.transaction_id != id {
+        }
+    }
+
+    // --- ignore bucket index (Phase 2 shape: parallel arrays) -----------
+    for (i, id) in ignore.transaction_ids.iter().enumerate() {
+        if !canonical.contains_key(id) {
+            report.push(
+                Severity::Error,
+                "dangling_transaction_reference",
+                format!(
+                    "ignore bucket references transaction id {:?}, which is not in the canonical collection",
+                    id
+                ),
+            );
+        }
+        match ignore.allocations.get(i) {
+            None => {
                 report.push(
                     Severity::Error,
                     "allocation_reference_mismatch",
                     format!(
-                        "vope {:?} allocation {} references {:?} but the parallel id is {:?}",
-                        v.name, id, alloc.transaction_id, id
+                        "ignore bucket has {} transaction references but {} allocations",
+                        ignore.transaction_ids.len(),
+                        ignore.allocations.len()
                     ),
                 );
             }
-            if alloc.amount.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64 {
-                report.push(
-                    Severity::Warning,
-                    "money_out_of_sane_range",
-                    format!(
-                        "vope {:?} allocation {:?} amount {} exceeds the sanity bound",
-                        v.name, alloc, alloc.amount
-                    ),
-                );
+            Some(alloc) => {
+                if &alloc.transaction_id != id {
+                    report.push(
+                        Severity::Error,
+                        "allocation_reference_mismatch",
+                        format!(
+                            "ignore bucket allocation {} references {:?} but the parallel id is {:?}",
+                            id, alloc.transaction_id, id
+                        ),
+                    );
+                }
+                if alloc.amount.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64 {
+                    report.push(
+                        Severity::Warning,
+                        "money_out_of_sane_range",
+                        format!(
+                            "ignore bucket allocation {:?} amount {} exceeds the sanity bound",
+                            alloc, alloc.amount
+                        ),
+                    );
+                }
             }
-        }
-    }
-
-    // --- financial consistency (warnings) --------------------------------
-    // Allocations of each canonical transaction should sum to its amount.
-    for t in canonical {
-        let allocated: Money = canonical_allocation_sum(envelopes, ignore, &t.id);
-        let mut count = 0usize;
-        for v in envelopes.iter().chain(std::iter::once(ignore)) {
-            count += v
-                .allocations
-                .iter()
-                .filter(|a| a.transaction_id == t.id)
-                .count();
-        }
-        if count == 0 {
-            report.push(
-                Severity::Warning,
-                "transaction_unallocated",
-                format!(
-                    "canonical transaction {:?} is not referenced by any envelope",
-                    t
-                ),
-            );
-        } else if allocated != t.amount {
-            report.push(
-                Severity::Warning,
-                "allocation_sum_mismatch",
-                format!(
-                    "canonical transaction {:?} amount {} but allocations sum to {} (diff {})",
-                    t,
-                    t.amount,
-                    allocated,
-                    t.amount - allocated
-                ),
-            );
-        }
-    }
-
-    // Envelope budgets sanity (negative budgets are legal; just sanity-bound).
-    for v in envelopes {
-        if v.budget.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64
-            || v.actual_amount.unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64
-        {
-            report.push(
-                Severity::Warning,
-                "money_out_of_sane_range",
-                format!("vope {:?} budget/actual exceeds the sanity bound", v.name),
-            );
         }
     }
 
     report
-}
-
-fn canonical_allocation_sum<'a>(
-    envelopes: &'a [crate::vope::Vope],
-    ignore: &'a crate::vope::Vope,
-    transaction_id: &str,
-) -> Money {
-    envelopes
-        .iter()
-        .chain(std::iter::once(ignore))
-        .flat_map(|v| v.allocations.iter())
-        .filter(|a| a.transaction_id == transaction_id)
-        .fold(Money::ZERO, |acc, a| acc + a.amount)
 }
 
 /// One envelope's balance recomputation diagnostic.
@@ -408,8 +502,8 @@ impl fmt::Display for BalanceDiagnostic {
     }
 }
 
-/// Recomputes every envelope's actual balance from its allocations and
-/// compares against the persisted value.
+/// Recomputes every envelope's actual balance from the allocations stored on
+/// the canonical transactions and compares against the persisted value.
 ///
 /// Diagnostic only (migration verification / debugging). Mismatches are
 /// expected for accounts with transfers or user-adjusted balances and for
@@ -419,13 +513,17 @@ pub fn validate_balances(account: &Account) -> Vec<BalanceDiagnostic> {
     let port = account.get_portfolio();
     port.view_vopes()
         .iter()
-        .map(|v| {
-            let recomputed: Money = v
-                .allocations
-                .iter()
-                .fold(Money::ZERO, |acc, a| acc + a.amount);
+        .map(|(id, v)| {
+            let recomputed: Money = port
+                .view_transactions()
+                .values()
+                .filter_map(|t| match t {
+                    transaction::Transaction::Bank(b) => b.allocations.get(id).map(|a| a.amount),
+                    transaction::Transaction::EnvelopeTransfer(_) => None,
+                })
+                .fold(Money::ZERO, |acc, a| acc + a);
             BalanceDiagnostic {
-                vope_id: v.id.clone(),
+                vope_id: id.clone(),
                 vope_name: v.name.clone(),
                 persisted: v.actual_amount,
                 recomputed,
