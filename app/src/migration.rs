@@ -64,7 +64,7 @@ use crate::{
     money::{Money, MoneyError},
     portfolio::IGNORE_BUCKET_NAME,
     transaction::{BankTransaction, EnvelopeAllocation, Transaction},
-    validation::validate_account,
+    validation::{validate_account, validate_balances},
     vope::Vope,
     Account, SCHEMA_VERSION,
 };
@@ -216,6 +216,32 @@ pub struct WarningRecord {
 /// their `leftover_minor` into a "total unallocated" figure.
 const MISMATCH_CODES: &[&str] = &["allocation_sum_mismatch"];
 
+/// One envelope's balance reconciliation row (Phase 3b diagnostics). The
+/// stored-vs-allocation-implied convention matches
+/// [`crate::validation::validate_balances`]: `delta = persisted - sum of the
+/// envelope's allocations`. `extra_dup` attributes within-envelope duplicate
+/// extra copies (migration share rule) to the envelope holding them, and
+/// `residual = delta - extra_dup` is what remains unexplained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReconciliationRow {
+    /// Envelope id (stable slug).
+    pub vope_id: String,
+    /// Envelope display name.
+    pub vope_name: String,
+    /// Stored `actual_amount` (minor units).
+    pub persisted_minor: i64,
+    /// Sum of allocations to this envelope (minor units).
+    pub allocation_sum_minor: i64,
+    /// `persisted_minor - allocation_sum_minor`.
+    pub delta_minor: i64,
+    /// Money in within-envelope duplicate extra copies (share rule).
+    pub extra_dup_minor: i64,
+    /// `delta_minor - extra_dup_minor`.
+    pub residual_minor: i64,
+    /// Canonical transactions with an allocation to this envelope.
+    pub transaction_count: usize,
+}
+
 /// Structured result of a successful migration. Serializable and displayable;
 /// callers (GUI, CLI, tests) can inspect every count without re-parsing files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -279,6 +305,11 @@ pub struct MigrationReport {
     /// the validation pass skips that code to avoid double-reporting.
     #[serde(default)]
     pub warning_records: Vec<WarningRecord>,
+    /// Per-envelope balance reconciliation rows, sorted by absolute delta
+    /// descending (ties broken by envelope id). One row per envelope,
+    /// ignore bucket excluded.
+    #[serde(default)]
+    pub reconciliation: Vec<ReconciliationRow>,
 }
 
 impl MigrationReport {
@@ -346,6 +377,63 @@ impl MigrationReport {
             "  un-migratable records: {}",
             self.unmigratable_record_count
         ));
+
+        // Balance reconciliation table (stored vs allocation-implied).
+        if !self.reconciliation.is_empty() {
+            lines.push(String::new());
+            lines.push("  balance reconciliation (stored actual vs allocation-implied):".to_string());
+            let id_w = self
+                .reconciliation
+                .iter()
+                .map(|r| r.vope_id.chars().count())
+                .max()
+                .unwrap_or(2)
+                .max(2);
+            let name_w = self
+                .reconciliation
+                .iter()
+                .map(|r| r.vope_name.chars().count())
+                .max()
+                .unwrap_or(4)
+                .max(4);
+            lines.push(format!(
+                "    {:<id_w$} | {:<name_w$} | {:>10} | {:>12} | {:>10} | {:>10} | {:>10} | {:>4}",
+                "id",
+                "name",
+                "stored",
+                "allocations",
+                "delta",
+                "extra_dup",
+                "residual",
+                "txs",
+                id_w = id_w,
+                name_w = name_w
+            ));
+            for r in &self.reconciliation {
+                lines.push(format!(
+                    "    {:<id_w$} | {:<name_w$} | {:>10} | {:>12} | {:>10} | {:>10} | {:>10} | {:>4}",
+                    r.vope_id,
+                    r.vope_name,
+                    dollars(r.persisted_minor),
+                    dollars(r.allocation_sum_minor),
+                    dollars(r.delta_minor),
+                    dollars(r.extra_dup_minor),
+                    dollars(r.residual_minor),
+                    r.transaction_count,
+                    id_w = id_w,
+                    name_w = name_w
+                ));
+            }
+            let nonzero = self.reconciliation.iter().filter(|r| r.delta_minor != 0).count();
+            let abs_sum: i64 = self.reconciliation.iter().map(|r| r.delta_minor.abs()).sum();
+            let delta_sum: i64 = self.reconciliation.iter().map(|r| r.delta_minor).sum();
+            lines.push(format!(
+                "    totals: {} envelope(s) with non-zero delta | sum|delta| {} | sum delta {}",
+                nonzero,
+                dollars(abs_sum),
+                dollars(delta_sum)
+            ));
+        }
 
         // Warnings by code (counts only — never per-item lines by default).
         if !self.warning_records.is_empty() {
@@ -435,6 +523,12 @@ fn verbose_warning_line(rec: &WarningRecord) -> String {
     rec.message.clone()
 }
 
+/// Renders minor units as a dollar amount (`$-42.10`), matching Money's
+/// Display convention used throughout the report.
+fn dollars(minor: i64) -> String {
+    Money::from_minor_units(minor).to_string()
+}
+
 /// Truncates a description to at most `max` chars (UTF-8 safe), marking
 /// truncation with `...`.
 fn truncate_description(desc: &str, max: usize) -> String {
@@ -457,6 +551,8 @@ struct TxGroup {
     occurrences: usize,
     /// Occurrences within a single bucket beyond the first (within-bucket merges).
     within_bucket_extra: usize,
+    /// Per-bucket within-bucket extra counts (for per-envelope diagnostics).
+    within_extra_by_bucket: Vec<(BucketRef, usize)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -502,6 +598,14 @@ fn collect_transactions(
                         if g.buckets.contains(&bucket) {
                             // Duplicate copy within the same bucket.
                             g.within_bucket_extra += 1;
+                            match g
+                                .within_extra_by_bucket
+                                .iter_mut()
+                                .find(|(b, _)| *b == bucket)
+                            {
+                                Some((_, n)) => *n += 1,
+                                None => g.within_extra_by_bucket.push((bucket, 1)),
+                            };
                         } else {
                             g.buckets.push(bucket);
                         }
@@ -515,6 +619,7 @@ fn collect_transactions(
                             buckets: vec![bucket],
                             occurrences: 1,
                             within_bucket_extra: 0,
+                            within_extra_by_bucket: Vec::new(),
                         });
                     }
                 }
@@ -849,6 +954,54 @@ pub fn migrate_legacy_file(
     let legacy_holdings_minor =
         convert_legacy_amount("holdings", legacy.port.holdings.amount)?.minor_units();
 
+    // Balance reconciliation: reuse validation's allocation-implied balances
+    // (delta = persisted - allocation-implied) and attribute within-envelope
+    // duplicate extra copies (migration share rule) to the envelope holding
+    // them. Reporting only: never alters the migrated file.
+    let mut extra_dup_by_env: HashMap<String, i64> = HashMap::new();
+    for g in &groups {
+        let k = g.buckets.len() as i64;
+        let share = g.amount.minor_units() / k;
+        for (bucket, extra) in &g.within_extra_by_bucket {
+            if let BucketRef::Envelope(i) = bucket {
+                if let Some((env_id, _)) = account.get_portfolio().view_vopes().get_index(*i) {
+                    *extra_dup_by_env.entry(env_id.clone()).or_insert(0) +=
+                        (*extra as i64) * share;
+                }
+            }
+        }
+    }
+    let mut tx_count_by_env: HashMap<String, usize> = HashMap::new();
+    for t in account.get_portfolio().view_transactions().values() {
+        if let Transaction::Bank(b) = t {
+            for env_id in b.allocations.keys() {
+                *tx_count_by_env.entry(env_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut reconciliation: Vec<ReconciliationRow> = validate_balances(&account)
+        .into_iter()
+        .map(|d| {
+            let extra_dup = extra_dup_by_env.get(&d.vope_id).copied().unwrap_or(0);
+            ReconciliationRow {
+                vope_id: d.vope_id.clone(),
+                vope_name: d.vope_name.clone(),
+                persisted_minor: d.persisted.minor_units(),
+                allocation_sum_minor: d.recomputed.minor_units(),
+                delta_minor: d.difference.minor_units(),
+                extra_dup_minor: extra_dup,
+                residual_minor: d.difference.minor_units() - extra_dup,
+                transaction_count: tx_count_by_env.get(&d.vope_id).copied().unwrap_or(0),
+            }
+        })
+        .collect();
+    reconciliation.sort_by(|a, b| {
+        b.delta_minor
+            .abs()
+            .cmp(&a.delta_minor.abs())
+            .then_with(|| a.vope_id.cmp(&b.vope_id))
+    });
+
     let report = MigrationReport {
         source_path: source.to_string_lossy().into_owned(),
         destination_path: destination.to_string_lossy().into_owned(),
@@ -885,6 +1038,7 @@ pub fn migrate_legacy_file(
         unmigratable_record_count: unmigratable.len(),
         warnings,
         warning_records: records,
+        reconciliation,
     };
 
     // -- Steps 9-10: serialize, then atomically write ----------------------
