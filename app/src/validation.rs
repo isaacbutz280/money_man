@@ -648,6 +648,12 @@ impl fmt::Display for BalanceDiagnostic {
 /// Recomputes every envelope's actual balance from the allocations stored on
 /// the canonical transactions and compares against the persisted value.
 ///
+/// The expected balance is `opening_balance_minor + sum of allocations` (the
+/// opening balance is the legacy carry-over; zero for runtime envelopes and
+/// the "preserve" migration, so their behaviour is unchanged). A transfer term
+/// would be added here once transfers exist; none is implemented yet, so
+/// `EnvelopeTransfer` contributes nothing.
+///
 /// Diagnostic only (migration verification / debugging). Mismatches are
 /// expected for accounts with transfers or user-adjusted balances and for
 /// migrated v1 files (whose v1 actuals reflected full amounts, not split
@@ -657,14 +663,17 @@ pub fn validate_balances(account: &Account) -> Vec<BalanceDiagnostic> {
     port.view_vopes()
         .iter()
         .map(|(id, v)| {
-            let recomputed: Money = port
+            let allocated: Money = port
                 .view_transactions()
                 .values()
                 .filter_map(|t| match t {
                     transaction::Transaction::Bank(b) => b.allocations.get(id).map(|a| a.amount),
+                    // Transfers are not implemented (Phase 3c); a transfer
+                    // term would be added here when they are.
                     transaction::Transaction::EnvelopeTransfer(_) => None,
                 })
                 .fold(Money::ZERO, |acc, a| acc + a);
+            let recomputed = v.opening_balance_minor + allocated;
             BalanceDiagnostic {
                 vope_id: id.clone(),
                 vope_name: v.name.clone(),

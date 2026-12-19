@@ -35,6 +35,14 @@ pub struct Envelope {
     /// `actual_amount_minor`. Persisted as-is; startup never recalculates it.
     #[serde(rename = "actual_amount_minor")]
     pub actual_amount: Money,
+    /// Opening balance carried over from before the allocation era. The
+    /// expected balance is `opening_balance_minor + sum of allocations`
+    /// (see [`crate::validation::validate_balances`]). Zero for runtime
+    /// envelopes and for the "preserve" migration; the archive migration
+    /// stores the legacy actual here. Omitted from the wire format when
+    /// zero, so preserve-mode output stays byte-identical.
+    #[serde(default, skip_serializing_if = "Money::is_zero")]
+    pub opening_balance_minor: Money,
     /// Ids of canonical transactions allocated to this envelope, sorted
     /// ascending by `(date, id)`. No transaction data is stored here.
     #[serde(default)]
@@ -42,12 +50,15 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Builds a new empty envelope with the given name and budget.
+    /// Builds a new empty envelope with the given name and budget. The
+    /// opening balance is zero (runtime-created envelopes have no legacy
+    /// carry-over).
     pub fn new(name: String, budget: Money) -> Envelope {
         Envelope {
             name,
             budget,
             actual_amount: Money::ZERO,
+            opening_balance_minor: Money::ZERO,
             transaction_ids: Vec::new(),
         }
     }
@@ -56,6 +67,13 @@ impl Envelope {
     /// to restore legacy balances verbatim).
     pub(crate) fn with_actual(mut self, actual: Money) -> Envelope {
         self.actual_amount = actual;
+        self
+    }
+
+    /// Sets the opening balance (crate-internal; used by the archive
+    /// migration to store the legacy actual as the carry-over).
+    pub(crate) fn with_opening_balance(mut self, opening: Money) -> Envelope {
+        self.opening_balance_minor = opening;
         self
     }
 }
