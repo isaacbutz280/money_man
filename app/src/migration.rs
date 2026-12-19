@@ -186,6 +186,36 @@ impl fmt::Display for MigrationError {
 
 impl error::Error for MigrationError {}
 
+/// One structured warning for the report's diagnostics. Reports never print
+/// `message` by default; it is only shown in verbose mode (and then with
+/// transaction descriptions, which the default output never includes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WarningRecord {
+    /// Machine-readable code, e.g. `allocation_sum_mismatch`.
+    pub code: String,
+    /// Human-readable detail (may contain a description; verbose only).
+    pub message: String,
+    /// Legacy transaction date (`YYYY-MM-DD`), when the warning is about one.
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Transaction description (never printed unless verbose).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Transaction amount in minor units, when known.
+    #[serde(default)]
+    pub amount_minor: Option<i64>,
+    /// Number of buckets the transaction was split across (splits only).
+    #[serde(default)]
+    pub bucket_count: Option<usize>,
+    /// Minor units left unallocated by the share rule (mismatch codes).
+    #[serde(default)]
+    pub leftover_minor: Option<i64>,
+}
+
+/// Warning codes whose records carry unallocated money; the report sums
+/// their `leftover_minor` into a "total unallocated" figure.
+const MISMATCH_CODES: &[&str] = &["allocation_sum_mismatch"];
+
 /// Structured result of a successful migration. Serializable and displayable;
 /// callers (GUI, CLI, tests) can inspect every count without re-parsing files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,86 +273,177 @@ pub struct MigrationReport {
     /// Human-readable warnings (normalizations, discrepancies, un-migratable
     /// records, validation warnings). Never empty unless truly clean.
     pub warnings: Vec<String>,
+    /// Structured per-warning diagnostics backing the report's
+    /// "warnings by code" section and verbose mode. `allocation_sum_mismatch`
+    /// is emitted once per transaction by the migration's split bookkeeping;
+    /// the validation pass skips that code to avoid double-reporting.
+    #[serde(default)]
+    pub warning_records: Vec<WarningRecord>,
 }
 
-impl fmt::Display for MigrationReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Migration report")?;
-        writeln!(
-            f,
+impl MigrationReport {
+    /// Renders the full report as text.
+    ///
+    /// The default (non-verbose) output never contains transaction
+    /// descriptions: summary counts, dollar amounts, envelope ids/names, and
+    /// warning counts by code only. With `verbose`, one compact line per
+    /// warning record is appended, which may include descriptions.
+    pub fn render(&self, verbose: bool) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("Migration report".to_string());
+        lines.push(format!(
             "  source:      {} ({})",
             self.source_path, self.source_format
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  destination: {} (schema v{})",
             self.destination_path, self.destination_schema_version
-        )?;
-        writeln!(
-            f,
-            "  account:     {:?} ({})",
+        ));
+        lines.push(format!(
+            "  account:     {} ({})",
             self.account_name, self.account_date
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  envelopes:   {} legacy -> {} migrated",
             self.legacy_envelope_count, self.migrated_envelope_count
-        )?;
-        writeln!(
-            f,
-            "  ignore:      {:?} -> {:?}",
+        ));
+        lines.push(format!(
+            "  ignore:      {} -> {}",
             self.legacy_ignore_bucket_name, self.migrated_ignore_bucket_name
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  transactions: {} legacy occurrences -> {} canonical records",
             self.legacy_transaction_occurrences, self.canonical_transactions_created
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  duplicates:  {} copies merged ({} within a single bucket)",
             self.duplicate_copies_merged, self.within_bucket_duplicate_merges
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  splits:      {} | ignore-routed: {} | allocation discrepancies: {}",
             self.split_transaction_count,
             self.ignore_transaction_count,
             self.allocation_discrepancy_count
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  amounts:     original {} minor / allocated {} minor (diff {})",
             self.total_original_amount_minor,
             self.total_allocated_amount_minor,
             self.total_original_amount_minor - self.total_allocated_amount_minor
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  budgeted:    {} -> {} minor | holdings: {} -> {} minor",
             self.legacy_budgeted_minor,
             self.migrated_budgeted_minor,
             self.legacy_holdings_minor,
             self.migrated_holdings_minor
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  overdrawn envelopes: {}",
             self.overdrawn_envelope_count
-        )?;
-        writeln!(
-            f,
+        ));
+        lines.push(format!(
             "  un-migratable records: {}",
             self.unmigratable_record_count
-        )?;
-        if !self.warnings.is_empty() {
-            writeln!(f, "  warnings:")?;
-            for w in &self.warnings {
-                writeln!(f, "    - {}", w)?;
+        ));
+
+        // Warnings by code (counts only — never per-item lines by default).
+        if !self.warning_records.is_empty() {
+            let mut counts: Vec<(&str, usize)> = Vec::new();
+            for rec in &self.warning_records {
+                match counts.iter_mut().find(|(c, _)| *c == rec.code.as_str()) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((rec.code.as_str(), 1)),
+                }
+            }
+            counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            lines.push(String::new());
+            lines.push("  warnings by code:".to_string());
+            for (code, n) in &counts {
+                let mut line = format!("    {}: {}", code, n);
+                if MISMATCH_CODES.contains(&code) {
+                    let leftover: i64 = self
+                        .warning_records
+                        .iter()
+                        .filter(|r| r.code.as_str() == *code)
+                        .filter_map(|r| r.leftover_minor)
+                        .sum();
+                    line.push_str(&format!(
+                        " (unallocated {})",
+                        Money::from_minor_units(leftover)
+                    ));
+                }
+                lines.push(line);
+            }
+        } else if !self.warnings.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "  warnings: {} (no structured records available)",
+                self.warnings.len()
+            ));
+        }
+
+        // Verbose: one compact line per warning record.
+        if verbose && !self.warning_records.is_empty() {
+            lines.push(String::new());
+            lines.push("  warnings (verbose):".to_string());
+            for rec in &self.warning_records {
+                lines.push(format!("    {}", verbose_warning_line(rec)));
             }
         }
-        Ok(())
+
+        lines.join("\n")
     }
+}
+
+impl fmt::Display for MigrationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.render(false))
+    }
+}
+
+/// One compact verbose line for a warning record: structured transaction
+/// records render as `date | description | amount | buckets | leftover`;
+/// anything else falls back to its message. Whole-struct Debug dumps (which
+/// some validation messages embed) are never printed.
+fn verbose_warning_line(rec: &WarningRecord) -> String {
+    if let (Some(date), Some(desc), Some(amount), Some(buckets), Some(leftover)) = (
+        rec.date.as_deref(),
+        rec.description.as_deref(),
+        rec.amount_minor,
+        rec.bucket_count,
+        rec.leftover_minor,
+    ) {
+        return format!(
+            "{} | {} | {} | {} bucket(s) | leftover {} minor",
+            date,
+            truncate_description(desc, 40),
+            Money::from_minor_units(amount),
+            buckets,
+            leftover
+        );
+    }
+    let dump_markers = [
+        "BankTransaction {",
+        "BankTransaction{",
+        "EnvelopeTransfer {",
+        "EnvelopeTransfer{",
+    ];
+    if dump_markers.iter().any(|m| rec.message.contains(m)) {
+        return format!("{}: (transaction details omitted)", rec.code);
+    }
+    rec.message.clone()
+}
+
+/// Truncates a description to at most `max` chars (UTF-8 safe), marking
+/// truncation with `...`.
+fn truncate_description(desc: &str, max: usize) -> String {
+    if desc.chars().count() <= max {
+        return desc.to_string();
+    }
+    let mut out: String = desc.chars().take(max.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 /// One legacy transaction string occurrence, grouped by content identity.
@@ -367,6 +488,7 @@ fn collect_transactions(
     unmigratable: &mut Vec<(String, String)>,
     occurrences: &mut usize,
     warnings: &mut Vec<String>,
+    records: &mut Vec<WarningRecord>,
 ) {
     for s in strings {
         *occurrences += 1;
@@ -404,6 +526,18 @@ fn collect_transactions(
                     "un-migratable transaction record in {}: {:?} ({})",
                     label, s, e
                 ));
+                records.push(WarningRecord {
+                    code: "unmigratable_record".to_string(),
+                    message: format!(
+                        "un-migratable transaction record in {}: {} ({})",
+                        label, s, e
+                    ),
+                    date: None,
+                    description: None,
+                    amount_minor: None,
+                    bucket_count: None,
+                    leftover_minor: None,
+                });
             }
         }
     }
@@ -456,6 +590,7 @@ pub fn migrate_legacy_file(
         })?;
 
     let mut warnings: Vec<String> = Vec::new();
+    let mut records: Vec<WarningRecord> = Vec::new();
 
     // -- Steps 3-6: build the v2 account in memory -------------------------
     let mut envelopes: IndexMap<String, Envelope> = IndexMap::new();
@@ -480,16 +615,36 @@ pub fn migrate_legacy_file(
     let recognized = legacy_ignore_name.eq_ignore_ascii_case("ignore")
         || legacy_ignore_name.eq_ignore_ascii_case("ignored");
     if !recognized {
-        warnings.push(format!(
-            "legacy ignore bucket named {:?} is not a recognized spelling; \
-             normalized to {:?}",
+        let msg = format!(
+            "legacy ignore bucket named {} is not a recognized spelling; \
+             normalized to {}",
             legacy_ignore_name, IGNORE_BUCKET_NAME
-        ));
+        );
+        warnings.push(msg.clone());
+        records.push(WarningRecord {
+            code: "ignore_bucket_name".to_string(),
+            message: msg,
+            date: None,
+            description: None,
+            amount_minor: None,
+            bucket_count: None,
+            leftover_minor: None,
+        });
     } else if legacy_ignore_name != IGNORE_BUCKET_NAME {
-        warnings.push(format!(
-            "legacy ignore bucket named {:?} normalized to {:?}",
+        let msg = format!(
+            "legacy ignore bucket named {} normalized to {}",
             legacy_ignore_name, IGNORE_BUCKET_NAME
-        ));
+        );
+        warnings.push(msg.clone());
+        records.push(WarningRecord {
+            code: "ignore_bucket_name".to_string(),
+            message: msg,
+            date: None,
+            description: None,
+            amount_minor: None,
+            bucket_count: None,
+            leftover_minor: None,
+        });
     }
     let ignore_budget =
         convert_legacy_amount(&legacy_ignore_name, legacy.port.ignored.budget.amount)?;
@@ -517,6 +672,7 @@ pub fn migrate_legacy_file(
             &mut unmigratable,
             &mut legacy_occurrences,
             &mut warnings,
+            &mut records,
         );
     }
     collect_transactions(
@@ -528,6 +684,7 @@ pub fn migrate_legacy_file(
         &mut unmigratable,
         &mut legacy_occurrences,
         &mut warnings,
+        &mut records,
     );
 
     // -- Step 5: canonical records + allocations ---------------------------
@@ -556,6 +713,7 @@ pub fn migrate_legacy_file(
         let allocated = share * k;
         if allocated != g.amount.minor_units() {
             allocation_discrepancy_count += 1;
+            let leftover = g.amount.minor_units() - allocated;
             warnings.push(format!(
                 "allocation discrepancy: {} | {} | {} split across {} bucket(s) \
                  allocates {} (leftover {} minor units preserved unallocated)",
@@ -564,8 +722,30 @@ pub fn migrate_legacy_file(
                 g.amount,
                 k,
                 allocated,
-                g.amount.minor_units() - allocated
+                leftover
             ));
+            // Structured record backing the report's by-code section and
+            // verbose mode. One record per mismatched transaction; the
+            // validation pass skips `allocation_sum_mismatch` so the same
+            // transaction is never reported twice.
+            records.push(WarningRecord {
+                code: "allocation_sum_mismatch".to_string(),
+                message: format!(
+                    "allocation discrepancy: {} | {} | {} split across {} bucket(s) \
+                     allocates {} (leftover {} minor units preserved unallocated)",
+                    g.date,
+                    g.desc,
+                    g.amount,
+                    k,
+                    allocated,
+                    leftover
+                ),
+                date: Some(g.date.format("%Y-%m-%d").to_string()),
+                description: Some(g.desc.clone()),
+                amount_minor: Some(g.amount.minor_units()),
+                bucket_count: Some(g.buckets.len()),
+                leftover_minor: Some(leftover),
+            });
         }
 
         canonical.insert(
@@ -639,11 +819,28 @@ pub fn migrate_legacy_file(
         });
     }
     for w in report_pre.warnings() {
+        // `allocation_sum_mismatch` is already reported structurally by the
+        // migration's split bookkeeping (one record per transaction, with
+        // date/description/amount/leftover). Skipping the validation copy
+        // avoids reporting the same transaction twice — and avoids printing
+        // its whole struct via Debug.
+        if w.code == "allocation_sum_mismatch" {
+            continue;
+        }
         // Avoid duplicating warnings we already surfaced explicitly.
         let s = w.to_string();
         if !warnings.contains(&s) {
             warnings.push(s);
         }
+        records.push(WarningRecord {
+            code: w.code.to_string(),
+            message: w.message.clone(),
+            date: None,
+            description: None,
+            amount_minor: None,
+            bucket_count: None,
+            leftover_minor: None,
+        });
     }
 
     // -- Step 8: build the report ------------------------------------------
@@ -687,6 +884,7 @@ pub fn migrate_legacy_file(
             .count(),
         unmigratable_record_count: unmigratable.len(),
         warnings,
+        warning_records: records,
     };
 
     // -- Steps 9-10: serialize, then atomically write ----------------------
