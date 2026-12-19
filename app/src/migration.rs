@@ -566,7 +566,7 @@ impl MigrationReport {
             lines.push("  warnings by code:".to_string());
             for (code, n) in &counts {
                 let mut line = format!("    {}: {}", code, n);
-                if MISMATCH_CODES.contains(&code) {
+                if MISMATCH_CODES.contains(code) {
                     let leftover: i64 = self
                         .warning_records
                         .iter()
