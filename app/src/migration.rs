@@ -62,7 +62,7 @@ use crate::{
     fingerprint,
     legacy::{parse_legacy_transaction, LegacyAccount},
     money::{Money, MoneyError},
-    portfolio::IGNORE_BUCKET_NAME,
+    portfolio::{IGNORE_BUCKET_NAME, TxState},
     transaction::{BankTransaction, EnvelopeAllocation, Transaction},
     validation::{validate_account, validate_balances},
     vope::Vope,
@@ -216,6 +216,68 @@ pub struct WarningRecord {
 /// their `leftover_minor` into a "total unallocated" figure.
 const MISMATCH_CODES: &[&str] = &["allocation_sum_mismatch"];
 
+/// Within-envelope duplicate diagnostics (Phase 3b). "Extra copies" are
+/// occurrences of a canonical record inside a bucket that already carries it;
+/// extra money uses the migration share rule (extra copies x per-bucket
+/// share) and feeds the reconciliation table's `extra_dup` column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DuplicateDiagnostics {
+    /// Canonical records with at least one within-envelope extra copy.
+    pub duplicate_groups: usize,
+    /// Total within-envelope extra copies merged.
+    pub extra_copies_merged: usize,
+    /// Total money in extra copies (minor units, signed).
+    pub extra_money_minor: i64,
+    /// Envelopes carrying extra money, sorted by absolute extra descending
+    /// (ties by id), limited to the top 10.
+    pub top_extra_envelopes: Vec<EnvelopeExtra>,
+}
+
+/// One envelope's share of within-envelope duplicate extra money.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvelopeExtra {
+    /// Envelope id (stable slug).
+    pub vope_id: String,
+    /// Envelope display name.
+    pub vope_name: String,
+    /// Extra money attributable to this envelope (minor units, signed).
+    pub extra_minor: i64,
+}
+
+/// Ignore-overlap diagnostics (Phase 3b): canonical records that live in the
+/// Ignore bucket AND carry one or more envelope allocations. The ignore bucket
+/// takes precedence in `Portfolio::state_of`, so overlaps resolve to Ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct IgnoreOverlapDiagnostics {
+    /// Canonical records in the Ignore bucket AND in >=1 envelope.
+    pub overlap_count: usize,
+    /// Of those, final state Ignored.
+    pub state_ignored_count: usize,
+    /// Of those, final state Assigned (always 0 for migrated files: the
+    /// ignore bucket takes precedence).
+    pub state_assigned_count: usize,
+    /// Overlaps carrying unallocated money (amount minus all allocations).
+    pub unallocated_count: usize,
+    /// Total money left unallocated on overlap records (minor units, signed).
+    pub unallocated_minor: i64,
+}
+
+/// Split-size histogram for multi-bucket canonical records (Phase 3b),
+/// matching the report's `split_transaction_count` bucketing rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SplitHistogram {
+    /// Split across exactly 2 buckets.
+    pub two_buckets: usize,
+    /// Split across 3-5 buckets.
+    pub three_to_five: usize,
+    /// Split across 6-10 buckets.
+    pub six_to_ten: usize,
+    /// Split across 11 or more buckets.
+    pub eleven_plus: usize,
+    /// Total amount (minor units, signed) of the 11+ group.
+    pub eleven_plus_amount_minor: i64,
+}
+
 /// One envelope's balance reconciliation row (Phase 3b diagnostics). The
 /// stored-vs-allocation-implied convention matches
 /// [`crate::validation::validate_balances`]: `delta = persisted - sum of the
@@ -310,6 +372,15 @@ pub struct MigrationReport {
     /// ignore bucket excluded.
     #[serde(default)]
     pub reconciliation: Vec<ReconciliationRow>,
+    /// Within-envelope duplicate diagnostics.
+    #[serde(default)]
+    pub duplicate_diagnostics: DuplicateDiagnostics,
+    /// Ignore-overlap diagnostics.
+    #[serde(default)]
+    pub ignore_overlap_diagnostics: IgnoreOverlapDiagnostics,
+    /// Split-size histogram for multi-bucket records.
+    #[serde(default)]
+    pub split_histogram: SplitHistogram,
 }
 
 impl MigrationReport {
@@ -434,6 +505,52 @@ impl MigrationReport {
                 dollars(delta_sum)
             ));
         }
+
+        // Duplicate / overlap / split-size diagnostics.
+        let dd = &self.duplicate_diagnostics;
+        lines.push(String::new());
+        lines.push("  duplicates (within envelope):".to_string());
+        lines.push(format!(
+            "    groups: {} | extra copies merged: {} | extra money: {}",
+            dd.duplicate_groups, dd.extra_copies_merged, dollars(dd.extra_money_minor)
+        ));
+        if dd.top_extra_envelopes.is_empty() {
+            lines.push("    top envelopes by extra money: (none)".to_string());
+        } else {
+            lines.push("    top envelopes by extra money:".to_string());
+            for e in &dd.top_extra_envelopes {
+                lines.push(format!(
+                    "      {} ({}) extra {}",
+                    e.vope_id, e.vope_name, dollars(e.extra_minor)
+                ));
+            }
+        }
+        let io = &self.ignore_overlap_diagnostics;
+        lines.push(String::new());
+        lines.push("  ignore overlap:".to_string());
+        lines.push(format!(
+            "    transactions in ignore AND in >=1 envelope: {}",
+            io.overlap_count
+        ));
+        lines.push(format!(
+            "    final state: ignored {} | assigned {} (ignore takes precedence)",
+            io.state_ignored_count, io.state_assigned_count
+        ));
+        lines.push(format!(
+            "    unallocated money: {} transaction(s), {}",
+            io.unallocated_count, dollars(io.unallocated_minor)
+        ));
+        let sh = &self.split_histogram;
+        lines.push(String::new());
+        lines.push("  split sizes (multi-bucket transactions):".to_string());
+        lines.push(format!(
+            "    2 buckets: {} | 3-5: {} | 6-10: {} | 11+: {} (total {})",
+            sh.two_buckets,
+            sh.three_to_five,
+            sh.six_to_ten,
+            sh.eleven_plus,
+            dollars(sh.eleven_plus_amount_minor)
+        ));
 
         // Warnings by code (counts only — never per-item lines by default).
         if !self.warning_records.is_empty() {
@@ -1002,6 +1119,104 @@ pub fn migrate_legacy_file(
             .then_with(|| a.vope_id.cmp(&b.vope_id))
     });
 
+    // Duplicate / overlap / split-size diagnostics (reporting only).
+    let port = account.get_portfolio();
+    let mut duplicate_groups = 0usize;
+    let mut extra_money_minor = 0i64;
+    for g in &groups {
+        if g.within_bucket_extra == 0 {
+            continue;
+        }
+        duplicate_groups += 1;
+        let k = g.buckets.len() as i64;
+        let share = g.amount.minor_units() / k;
+        extra_money_minor += (g.within_bucket_extra as i64) * share;
+    }
+    let mut top_extra_envelopes: Vec<EnvelopeExtra> = extra_dup_by_env
+        .iter()
+        .filter(|(_, extra)| **extra != 0)
+        .map(|(id, extra)| EnvelopeExtra {
+            vope_id: id.clone(),
+            vope_name: port
+                .view_vopes()
+                .get(id)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| id.clone()),
+            extra_minor: *extra,
+        })
+        .collect();
+    top_extra_envelopes.sort_by(|a, b| {
+        b.extra_minor
+            .abs()
+            .cmp(&a.extra_minor.abs())
+            .then_with(|| a.vope_id.cmp(&b.vope_id))
+    });
+    top_extra_envelopes.truncate(10);
+    let duplicate_diagnostics = DuplicateDiagnostics {
+        duplicate_groups,
+        extra_copies_merged: within_bucket_duplicate_merges,
+        extra_money_minor,
+        top_extra_envelopes,
+    };
+
+    // Ignore overlap: canonical records in the ignore bucket AND carrying at
+    // least one envelope allocation. The ignore bucket takes precedence in
+    // state_of, so overlaps resolve to Ignored, not Assigned.
+    let mut overlap_count = 0usize;
+    let mut state_ignored_count = 0usize;
+    let mut state_assigned_count = 0usize;
+    let mut unallocated_count = 0usize;
+    let mut unallocated_minor = 0i64;
+    for g in &groups {
+        let has_ignore = g.buckets.contains(&BucketRef::Ignore);
+        let has_envelope = g
+            .buckets
+            .iter()
+            .any(|b| matches!(b, BucketRef::Envelope(_)));
+        if !(has_ignore && has_envelope) {
+            continue;
+        }
+        overlap_count += 1;
+        let id = fingerprint::transaction_id(g.date, &g.desc, g.amount);
+        match port.state_of(&id) {
+            Some(TxState::Ignored) => state_ignored_count += 1,
+            Some(TxState::Assigned) => state_assigned_count += 1,
+            _ => {}
+        }
+        let k = g.buckets.len() as i64;
+        let share = g.amount.minor_units() / k;
+        let leftover = g.amount.minor_units() - share * k;
+        if leftover != 0 {
+            unallocated_count += 1;
+            unallocated_minor += leftover;
+        }
+    }
+    let ignore_overlap_diagnostics = IgnoreOverlapDiagnostics {
+        overlap_count,
+        state_ignored_count,
+        state_assigned_count,
+        unallocated_count,
+        unallocated_minor,
+    };
+
+    // Split-size histogram (same bucketing rule as split_transaction_count).
+    let mut split_histogram = SplitHistogram::default();
+    for g in &groups {
+        let k = g.buckets.len();
+        if k <= 1 {
+            continue;
+        }
+        match k {
+            2 => split_histogram.two_buckets += 1,
+            3..=5 => split_histogram.three_to_five += 1,
+            6..=10 => split_histogram.six_to_ten += 1,
+            _ => {
+                split_histogram.eleven_plus += 1;
+                split_histogram.eleven_plus_amount_minor += g.amount.minor_units();
+            }
+        }
+    }
+
     let report = MigrationReport {
         source_path: source.to_string_lossy().into_owned(),
         destination_path: destination.to_string_lossy().into_owned(),
@@ -1039,6 +1254,9 @@ pub fn migrate_legacy_file(
         warnings,
         warning_records: records,
         reconciliation,
+        duplicate_diagnostics,
+        ignore_overlap_diagnostics,
+        split_histogram,
     };
 
     // -- Steps 9-10: serialize, then atomically write ----------------------
