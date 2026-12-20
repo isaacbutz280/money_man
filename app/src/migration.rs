@@ -76,6 +76,60 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// How a legacy migration treats the legacy transactions.
+///
+/// * [`HistoryMode::Preserve`] (the default) keeps each transaction's legacy
+///   allocation shares and populates the reconciliation diagnostics.
+/// * [`HistoryMode::Archive`] archives every canonical transaction into the
+///   ignore bucket and preserves each envelope's stored balance/budget as its
+///   opening balance, so re-importing the old bank CSVs classifies every row
+///   as already known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryMode {
+    /// Preserve legacy allocation shares (default).
+    Preserve,
+    /// Archive all transactions into the ignore bucket; envelopes keep their
+    /// stored balances as opening balances.
+    Archive,
+}
+
+impl Default for HistoryMode {
+    fn default() -> Self {
+        HistoryMode::Preserve
+    }
+}
+
+/// Options controlling a legacy migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationOptions {
+    /// Replace the destination file if it already exists.
+    pub overwrite: bool,
+    /// How to treat the legacy transactions.
+    pub history: HistoryMode,
+}
+
+impl Default for MigrationOptions {
+    fn default() -> Self {
+        MigrationOptions {
+            overwrite: false,
+            history: HistoryMode::Preserve,
+        }
+    }
+}
+
+/// One row of the archive report's per-envelope table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveEnvelopeRow {
+    /// Stable envelope id.
+    pub vope_id: String,
+    /// Envelope display name.
+    pub vope_name: String,
+    /// Stored budget (minor units), preserved verbatim.
+    pub budget_minor: i64,
+    /// Stored balance preserved as the opening balance (minor units).
+    pub opening_balance_minor: i64,
+}
+
 /// Errors produced by [`migrate_legacy_file`].
 #[derive(Debug)]
 pub enum MigrationError {
@@ -115,6 +169,15 @@ pub enum MigrationError {
     /// exists but is not loadable — the caller should investigate before
     /// deleting anything).
     ReopenFailed { path: PathBuf, reason: String },
+    /// Archive-mode verification failed: the migrated budget/balance totals do
+    /// not equal the legacy totals (the migration must not silently drop or
+    /// invent money).
+    ArchiveTotalsMismatch {
+        migrated_budget_minor: i64,
+        migrated_balance_minor: i64,
+        legacy_budget_minor: i64,
+        legacy_balance_minor: i64,
+    },
 }
 
 impl fmt::Display for MigrationError {
@@ -178,6 +241,22 @@ impl fmt::Display for MigrationError {
                     "migrated file {:?} was written but could not be reopened: {} \
                      (the source file is unchanged; investigate before deleting the destination)",
                     path, reason
+                )
+            }
+            MigrationError::ArchiveTotalsMismatch {
+                migrated_budget_minor,
+                migrated_balance_minor,
+                legacy_budget_minor,
+                legacy_balance_minor,
+            } => {
+                write!(
+                    f,
+                    "archive verification failed: migrated budget/balance totals {} / {} minor \
+                     do not match legacy totals {} / {} minor (nothing was written)",
+                    migrated_budget_minor,
+                    migrated_balance_minor,
+                    legacy_budget_minor,
+                    legacy_balance_minor
                 )
             }
         }
@@ -381,6 +460,26 @@ pub struct MigrationReport {
     /// Split-size histogram for multi-bucket records.
     #[serde(default)]
     pub split_histogram: SplitHistogram,
+    /// History mode used for this migration. Archive mode replaces the
+    /// reconciliation diagnostics with the archive summary below.
+    #[serde(default)]
+    pub history_mode: HistoryMode,
+    /// Earliest archived transaction date (ISO), archive mode only.
+    #[serde(default)]
+    pub archived_date_min: Option<String>,
+    /// Latest archived transaction date (ISO), archive mode only.
+    #[serde(default)]
+    pub archived_date_max: Option<String>,
+    /// Per-envelope archive table (id, name, budget, opening balance),
+    /// sorted by envelope id. Archive mode only.
+    #[serde(default)]
+    pub archive_envelopes: Vec<ArchiveEnvelopeRow>,
+    /// Sum of migrated envelope budgets (minor units), archive mode.
+    #[serde(default)]
+    pub archive_budget_total_minor: i64,
+    /// Sum of migrated envelope opening balances (minor units), archive mode.
+    #[serde(default)]
+    pub archive_balance_total_minor: i64,
 }
 
 impl MigrationReport {
@@ -391,6 +490,9 @@ impl MigrationReport {
     /// warning counts by code only. With `verbose`, one compact line per
     /// warning record is appended, which may include descriptions.
     pub fn render(&self, verbose: bool) -> String {
+        if self.history_mode == HistoryMode::Archive {
+            return self.render_archive(verbose);
+        }
         let mut lines: Vec<String> = Vec::new();
         lines.push("Migration report".to_string());
         lines.push(format!(
@@ -599,6 +701,86 @@ impl MigrationReport {
 
         lines.join("\n")
     }
+
+    /// Renders the archive-mode report. Archive mode archives every legacy
+    /// transaction into the ignore bucket, so the reconciliation table (shares
+    /// and discrepancies) is replaced by counts, the archived date range, and
+    /// a per-envelope budget/balance table.
+    fn render_archive(&self, _verbose: bool) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("Migration report (archive mode)".to_string());
+        lines.push(format!(
+            "  source:      {} ({})",
+            self.source_path, self.source_format
+        ));
+        lines.push(format!(
+            "  destination: {} (schema v{})",
+            self.destination_path, self.destination_schema_version
+        ));
+        lines.push(format!(
+            "  account:     {} ({})",
+            self.account_name, self.account_date
+        ));
+        lines.push(format!(
+            "  envelopes:   {} legacy -> {} migrated",
+            self.legacy_envelope_count, self.migrated_envelope_count
+        ));
+        lines.push(format!(
+            "  transactions: {} legacy occurrences -> {} canonical records archived ({} duplicate copies merged)",
+            self.legacy_transaction_occurrences,
+            self.canonical_transactions_created,
+            self.duplicate_copies_merged
+        ));
+        match (&self.archived_date_min, &self.archived_date_max) {
+            (Some(min), Some(max)) => {
+                lines.push(format!("  archived date range: {} .. {}", min, max));
+            }
+            _ => {
+                lines.push("  archived date range: (none)".to_string());
+            }
+        }
+        lines.push(format!(
+            "  budget total: {} | balance (opening) total: {} | overdrawn envelopes: {}",
+            dollars(self.archive_budget_total_minor),
+            dollars(self.archive_balance_total_minor),
+            self.overdrawn_envelope_count
+        ));
+
+        // Per-envelope archive table.
+        if !self.archive_envelopes.is_empty() {
+            lines.push(String::new());
+            lines.push("  archived envelopes:".to_string());
+            let id_w = self
+                .archive_envelopes
+                .iter()
+                .map(|r| r.vope_id.chars().count())
+                .max()
+                .unwrap_or(2)
+                .max(2);
+            let name_w = self
+                .archive_envelopes
+                .iter()
+                .map(|r| r.vope_name.chars().count())
+                .max()
+                .unwrap_or(4)
+                .max(4);
+            lines.push(format!(
+                "    {:<id_w$} | {:<name_w$} | {:>12} | {:>18}",
+                "id", "name", "budget", "balance (opening)"
+            ));
+            for row in &self.archive_envelopes {
+                lines.push(format!(
+                    "    {:<id_w$} | {:<name_w$} | {:>12} | {:>18}",
+                    row.vope_id,
+                    row.vope_name,
+                    dollars(row.budget_minor),
+                    dollars(row.opening_balance_minor)
+                ));
+            }
+        }
+
+        lines.join("\n")
+    }
 }
 
 impl fmt::Display for MigrationReport {
@@ -775,7 +957,7 @@ fn convert_legacy_amount(vope: &str, value: f64) -> Result<Money, MigrationError
     })
 }
 
-/// Migrates a legacy account file to schema v2.
+/// Migrates a legacy account file to schema v2 in [`HistoryMode::Preserve`].
 ///
 /// * The source is never written, renamed or deleted.
 /// * The destination must not exist unless `overwrite` is `true`.
@@ -787,6 +969,28 @@ pub fn migrate_legacy_file(
     destination: &Path,
     overwrite: bool,
 ) -> Result<MigrationReport, MigrationError> {
+    migrate_legacy_file_with_options(
+        source,
+        destination,
+        MigrationOptions {
+            overwrite,
+            history: HistoryMode::Preserve,
+        },
+    )
+}
+
+/// Migrates a legacy account file to schema v2 with explicit options.
+///
+/// The same guarantees as [`migrate_legacy_file`] apply. `options.history`
+/// selects [`HistoryMode::Preserve`] (default; keeps legacy allocation shares
+/// and reconciliation diagnostics) or [`HistoryMode::Archive`] (archives every
+/// legacy transaction into the ignore bucket and preserves each envelope's
+/// stored balance/budget as its opening balance).
+pub fn migrate_legacy_file_with_options(
+    source: &Path,
+    destination: &Path,
+    options: MigrationOptions,
+) -> Result<MigrationReport, MigrationError> {
     // -- Step 1: guard the source and destination -------------------------
     if !source.exists() {
         return Err(MigrationError::SourceMissing(source.to_path_buf()));
@@ -796,9 +1000,11 @@ pub fn migrate_legacy_file(
             source.to_path_buf(),
         ));
     }
-    if destination.exists() && !overwrite {
+    if destination.exists() && !options.overwrite {
         return Err(MigrationError::DestinationExists(destination.to_path_buf()));
     }
+
+    let history = options.history;
 
     // -- Step 2: read + deserialize the legacy representation --------------
     let raw = fs::read(source).map_err(|e| MigrationError::SourceUnreadable {
@@ -824,10 +1030,14 @@ pub fn migrate_legacy_file(
         // Slug of the legacy name; collisions get `_2`, `_3`, ... in file
         // order. The id is stable across later renames.
         let id = envelope::unique_slug_id(&legacy_vope.name, &mut used_envelope_ids);
-        envelopes.insert(
-            id,
-            Envelope::new(legacy_vope.name.clone(), budget).with_actual(actual),
-        );
+        let mut env = Envelope::new(legacy_vope.name.clone(), budget).with_actual(actual);
+        if history == HistoryMode::Archive {
+            // Archive mode preserves the stored balance as the envelope's
+            // opening balance, so the envelope's identity is unchanged after
+            // its transactions are archived away.
+            env = env.with_opening_balance(actual);
+        }
+        envelopes.insert(id, env);
     }
 
     // Ignore bucket: recognized spellings normalize to the canonical name;
@@ -876,7 +1086,12 @@ pub fn migrate_legacy_file(
     )?;
     let mut ignore = Vope::ignore_bucket();
     ignore.budget = ignore_budget;
-    ignore.actual_amount = ignore_actual;
+    if history == HistoryMode::Preserve {
+        ignore.actual_amount = ignore_actual;
+    }
+    // Archive mode: the ignore bucket is the archive. Its balance starts at
+    // zero and accumulates the archived transactions below, following the
+    // Phase 3 assign-to-ignore convention (allocation + balance increment).
 
     // Group transaction occurrences by content identity.
     let mut groups: Vec<TxGroup> = Vec::new();
@@ -930,10 +1145,11 @@ pub fn migrate_legacy_file(
         // Per-bucket share: amount split evenly across distinct buckets,
         // truncated toward zero. Leftover minor units are a reported
         // discrepancy — never absorbed, never used to alter balances.
+        // Preserve mode only; archive mode routes whole transactions.
         let k = g.buckets.len() as i64;
         let share = g.amount.minor_units() / k;
         let allocated = share * k;
-        if allocated != g.amount.minor_units() {
+        if history == HistoryMode::Preserve && allocated != g.amount.minor_units() {
             allocation_discrepancy_count += 1;
             let leftover = g.amount.minor_units() - allocated;
             warnings.push(format!(
@@ -981,32 +1197,40 @@ pub fn migrate_legacy_file(
             }),
         );
 
-        for bucket in &g.buckets {
-            let alloc = Money::from_minor_units(share);
-            total_allocated += share;
-            match bucket {
-                BucketRef::Envelope(i) => {
-                    let env_id = envelopes.get_index(*i).unwrap().0.clone();
-                    envelopes
-                        .get_mut(&env_id)
-                        .unwrap()
-                        .transaction_ids
-                        .push(id.clone());
-                    canonical
-                        .get_mut(&id)
-                        .unwrap()
-                        .bank_allocations_mut()
-                        .unwrap()
-                        .insert(
-                            env_id,
-                            EnvelopeAllocation {
-                                amount: alloc,
-                                assigned_by: None,
-                                assigned_at: None,
-                            },
-                        );
+        if history == HistoryMode::Archive {
+            // Archive mode: route the whole canonical transaction to the
+            // ignore bucket, following the Phase 3 assign-to-ignore
+            // convention (allocation reference + balance increment).
+            ignore.push_allocation(id.clone(), g.amount);
+            ignore.actual_amount += g.amount;
+        } else {
+            for bucket in &g.buckets {
+                let alloc = Money::from_minor_units(share);
+                total_allocated += share;
+                match bucket {
+                    BucketRef::Envelope(i) => {
+                        let env_id = envelopes.get_index(*i).unwrap().0.clone();
+                        envelopes
+                            .get_mut(&env_id)
+                            .unwrap()
+                            .transaction_ids
+                            .push(id.clone());
+                        canonical
+                            .get_mut(&id)
+                            .unwrap()
+                            .bank_allocations_mut()
+                            .unwrap()
+                            .insert(
+                                env_id,
+                                EnvelopeAllocation {
+                                    amount: alloc,
+                                    assigned_by: None,
+                                    assigned_at: None,
+                                },
+                            );
+                    }
+                    BucketRef::Ignore => ignore.push_allocation(id.clone(), alloc),
                 }
-                BucketRef::Ignore => ignore.push_allocation(id.clone(), alloc),
             }
         }
     }
@@ -1019,6 +1243,11 @@ pub fn migrate_legacy_file(
             da.cmp(&db).then_with(|| a.cmp(b))
         });
     }
+
+    // Archive mode: remember the canonical ids so the reopened file can be
+    // verified to contain every archived transaction (this is what makes a
+    // re-import classify the old rows as already known).
+    let archived_ids: Vec<String> = canonical.keys().cloned().collect();
 
     // -- Step 3 (cont.): assemble the account ------------------------------
     let canonical_count = canonical.len();
@@ -1217,6 +1446,58 @@ pub fn migrate_legacy_file(
         }
     }
 
+    // Archive-mode summary: date range, per-envelope table, and totals. The
+    // reconciliation diagnostics above are preserve-only and are not rendered
+    // in archive mode.
+    let mut archived_date_min: Option<String> = None;
+    let mut archived_date_max: Option<String> = None;
+    let mut archive_envelopes: Vec<ArchiveEnvelopeRow> = Vec::new();
+    let mut archive_budget_total_minor = 0i64;
+    let mut archive_balance_total_minor = 0i64;
+    if history == HistoryMode::Archive {
+        let dates: Vec<_> = account
+            .get_portfolio()
+            .view_transactions()
+            .values()
+            .map(|t| t.date())
+            .collect();
+        if let (Some(min), Some(max)) = (dates.iter().min().copied(), dates.iter().max().copied()) {
+            archived_date_min = Some(min.format("%Y-%m-%d").to_string());
+            archived_date_max = Some(max.format("%Y-%m-%d").to_string());
+        }
+        for (id, env) in account.get_portfolio().view_vopes() {
+            archive_budget_total_minor += env.budget.minor_units();
+            archive_balance_total_minor += env.opening_balance_minor.minor_units();
+            archive_envelopes.push(ArchiveEnvelopeRow {
+                vope_id: id.clone(),
+                vope_name: env.name.clone(),
+                budget_minor: env.budget.minor_units(),
+                opening_balance_minor: env.opening_balance_minor.minor_units(),
+            });
+        }
+        archive_envelopes.sort_by(|a, b| a.vope_id.cmp(&b.vope_id));
+
+        // Verification: the migrated budget/balance totals must equal the
+        // legacy totals (the migration must not drop or invent money).
+        let mut legacy_budget_total = 0i64;
+        let mut legacy_balance_total = 0i64;
+        for v in &legacy.port.envelopes {
+            legacy_budget_total += convert_legacy_amount(&v.name, v.budget.amount)?.minor_units();
+            legacy_balance_total +=
+                convert_legacy_amount(&v.name, v.actual_amount.amount)?.minor_units();
+        }
+        if archive_budget_total_minor != legacy_budget_total
+            || archive_balance_total_minor != legacy_balance_total
+        {
+            return Err(MigrationError::ArchiveTotalsMismatch {
+                migrated_budget_minor: archive_budget_total_minor,
+                migrated_balance_minor: archive_balance_total_minor,
+                legacy_budget_minor: legacy_budget_total,
+                legacy_balance_minor: legacy_balance_total,
+            });
+        }
+    }
+
     let report = MigrationReport {
         source_path: source.to_string_lossy().into_owned(),
         destination_path: destination.to_string_lossy().into_owned(),
@@ -1257,6 +1538,12 @@ pub fn migrate_legacy_file(
         duplicate_diagnostics,
         ignore_overlap_diagnostics,
         split_histogram,
+        history_mode: history,
+        archived_date_min,
+        archived_date_max,
+        archive_envelopes,
+        archive_budget_total_minor,
+        archive_balance_total_minor,
     };
 
     // -- Steps 9-10: serialize, then atomically write ----------------------
@@ -1287,6 +1574,19 @@ pub fn migrate_legacy_file(
                     .join("\n")
             ),
         });
+    }
+
+    // Archive mode: every archived canonical id must be known to the
+    // reopened file (this is what makes a re-import classify rows as known).
+    if history == HistoryMode::Archive {
+        for id in &archived_ids {
+            if !reopened.get_portfolio().contains_transaction(id) {
+                return Err(MigrationError::ReopenFailed {
+                    path: destination.to_path_buf(),
+                    reason: format!("archived transaction {} is not present after reopen", id),
+                });
+            }
+        }
     }
 
     // -- Step 13: return the report ----------------------------------------

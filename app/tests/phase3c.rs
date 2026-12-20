@@ -8,7 +8,12 @@
 use std::path::PathBuf;
 
 use app::assign::AssignSpec;
+use app::legacy::LegacyAccount;
+use app::migration::{
+    migrate_legacy_file_with_options, HistoryMode, MigrationOptions, MigrationReport,
+};
 use app::money::Money;
+use app::transaction::Transaction;
 use app::Account;
 
 // ---- helpers ------------------------------------------------------------
@@ -165,5 +170,202 @@ fn opening_balance_nonzero_round_trips_through_save_open() {
         vopes.get("zero").expect("zero").opening_balance_minor,
         Money::ZERO
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Step 2: archive migration ------------------------------------------
+
+/// The sanitized legacy fixture used by the migration tests.
+fn fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_acc.json")
+}
+
+/// The committed expected output of a preserve-mode migration of the fixture.
+fn expected_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/migrated_fixture_expected.json")
+}
+
+/// Copies the sanitized fixture into a fresh temp directory, migrates it with
+/// the given history mode, and returns (dir, source, destination, report).
+fn migrate_fixture_with(
+    tag: &str,
+    history: HistoryMode,
+) -> (PathBuf, PathBuf, PathBuf, MigrationReport) {
+    let dir = temp_dir(tag);
+    let src = dir.join("legacy_acc.json");
+    std::fs::copy(fixture_path(), &src).expect("copy fixture");
+    let dst = dir.join("migrated_acc.json");
+    let report = migrate_legacy_file_with_options(
+        &src,
+        &dst,
+        MigrationOptions {
+            overwrite: false,
+            history,
+        },
+    )
+    .unwrap_or_else(|e| panic!("migrate_fixture_with({tag}, {history:?}) failed: {e}"));
+    (dir, src, dst, report)
+}
+
+/// Archive mode: every canonical transaction is archived to the ignore bucket
+/// with zero allocations, every envelope ends up with zero transaction ids,
+/// and every archived id is known to the reopened portfolio.
+#[test]
+fn archive_mode_archives_every_transaction_with_zero_allocations() {
+    let (dir, _src, dst, report) = migrate_fixture_with("archive_zeros", HistoryMode::Archive);
+    assert_eq!(report.history_mode, HistoryMode::Archive);
+
+    let acc = Account::open(dst).expect("open migrated");
+    let port = acc.get_portfolio();
+
+    let mut tx_count = 0;
+    for (id, t) in port.view_transactions() {
+        tx_count += 1;
+        match t {
+            Transaction::Bank(b) => assert!(
+                b.allocations.is_empty(),
+                "transaction {id} has allocations: {:?}",
+                b.allocations
+            ),
+            Transaction::EnvelopeTransfer(_) => {
+                panic!("unexpected envelope transfer in archive migration")
+            }
+        }
+        assert!(port.contains_transaction(id), "transaction {id} is not known");
+    }
+    assert_eq!(tx_count, report.canonical_transactions_created);
+
+    for (id, env) in port.view_vopes() {
+        assert!(
+            env.transaction_ids.is_empty(),
+            "envelope {id} has transaction ids: {:?}",
+            env.transaction_ids
+        );
+    }
+
+    let ignore = port.view_ignore();
+    for id in port.view_transactions().keys() {
+        assert!(
+            ignore.transaction_ids.iter().any(|t| t == id),
+            "ignore bucket is missing archived transaction {id}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Archive mode: budgets and balances are carried over verbatim, and each
+/// envelope's opening balance equals its stored actual amount (the balance
+/// identity `actual == opening + allocations` holds with zero allocations).
+#[test]
+fn archive_mode_preserves_balances_and_budgets_verbatim() {
+    let (dir, src, dst, _report) = migrate_fixture_with("archive_verbatim", HistoryMode::Archive);
+
+    let legacy_raw = std::fs::read(&src).expect("read legacy fixture");
+    let legacy: LegacyAccount = serde_json::from_slice(&legacy_raw).expect("parse legacy");
+
+    let acc = Account::open(dst).expect("open migrated");
+    let port = acc.get_portfolio();
+
+    for legacy_vope in &legacy.port.envelopes {
+        let expected_budget =
+            Money::from_f64_rounded(legacy_vope.budget.amount).expect("convert budget");
+        let expected_actual =
+            Money::from_f64_rounded(legacy_vope.actual_amount.amount).expect("convert actual");
+        let env = port
+            .view_vopes()
+            .values()
+            .find(|e| e.name == legacy_vope.name)
+            .unwrap_or_else(|| panic!("missing migrated envelope {}", legacy_vope.name));
+        assert_eq!(env.budget, expected_budget, "budget mismatch for {}", legacy_vope.name);
+        assert_eq!(
+            env.actual_amount, expected_actual,
+            "actual mismatch for {}", legacy_vope.name
+        );
+        assert_eq!(
+            env.opening_balance_minor, expected_actual,
+            "opening balance != stored actual for {}", legacy_vope.name
+        );
+    }
+
+    assert_balance_identity(&acc, "archive migrated");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Archive mode: the migrated file reopens cleanly, survives a save/open round
+/// trip, and stays clean.
+#[test]
+fn archive_mode_reopens_clean_and_round_trips_through_save() {
+    let (dir, _src, dst, _report) = migrate_fixture_with("archive_roundtrip", HistoryMode::Archive);
+
+    let mut acc = Account::open(dst.clone()).expect("open migrated");
+    let vreport = app::validation::validate_account(&acc);
+    assert!(vreport.is_clean(), "archive migrated file is not clean: {vreport}");
+
+    let resaved = dir.join("resaved_acc.json");
+    acc.save_as(&resaved).expect("save_as");
+    let reopened = Account::open(resaved).expect("reopen resaved");
+    let vreport2 = app::validation::validate_account(&reopened);
+    assert!(vreport2.is_clean(), "resaved archive file is not clean: {vreport2}");
+
+    assert_eq!(
+        acc.get_portfolio().view_vopes().len(),
+        reopened.get_portfolio().view_vopes().len()
+    );
+    assert_eq!(
+        acc.get_portfolio().view_transactions().len(),
+        reopened.get_portfolio().view_transactions().len()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The options struct defaults to preserve mode, and an explicit preserve-mode
+/// migration reproduces the committed expected fixture byte for byte.
+#[test]
+fn default_options_use_preserve_mode_and_match_expected_fixture() {
+    assert_eq!(HistoryMode::default(), HistoryMode::Preserve);
+    assert_eq!(MigrationOptions::default().history, HistoryMode::Preserve);
+
+    let (dir, _src, dst, report) = migrate_fixture_with("archive_preserve", HistoryMode::Preserve);
+    assert_eq!(report.history_mode, HistoryMode::Preserve);
+    let expected = std::fs::read(expected_path()).expect("read expected fixture");
+    assert_eq!(std::fs::read(&dst).expect("read migrated"), expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The archive report carries the headline counts, a date range, a per-envelope
+/// table sorted by id, and totals that equal the sum over that table. Its
+/// default render never leaks transaction descriptions.
+#[test]
+fn archive_report_has_counts_date_range_and_totals() {
+    let (dir, _src, _dst, report) = migrate_fixture_with("archive_report", HistoryMode::Archive);
+
+    assert_eq!(report.legacy_transaction_occurrences, 12);
+    assert_eq!(report.canonical_transactions_created, 11);
+    assert_eq!(report.duplicate_copies_merged, 1);
+    assert!(report.archived_date_min.is_some());
+    assert!(report.archived_date_max.is_some());
+
+    let ids: Vec<&str> = report.archive_envelopes.iter().map(|r| r.vope_id.as_str()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted, "archive envelope table is not sorted by id");
+
+    let budget_sum: i64 = report.archive_envelopes.iter().map(|r| r.budget_minor).sum();
+    let balance_sum: i64 = report
+        .archive_envelopes
+        .iter()
+        .map(|r| r.opening_balance_minor)
+        .sum();
+    assert_eq!(report.archive_budget_total_minor, budget_sum);
+    assert_eq!(report.archive_balance_total_minor, balance_sum);
+
+    let out = report.render(false);
+    assert!(out.contains("archive mode"), "got:\n{out}");
+    assert!(out.contains("archived date range"), "got:\n{out}");
+    for desc in ["Fixture Market", "Fixture Fuel", "Split Vendor Co"] {
+        assert!(!out.contains(desc), "archive render leaked {desc:?}:\n{out}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
