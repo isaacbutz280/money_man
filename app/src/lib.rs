@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
 use import::ImportReport;
 use log;
+use money::Money;
 use serde;
 use serde_json;
 use std::{
@@ -22,6 +23,7 @@ pub mod import;
 pub mod legacy;
 pub mod migration;
 pub mod money;
+pub mod operation;
 pub mod portfolio;
 pub mod transaction;
 pub mod undo;
@@ -695,6 +697,142 @@ impl Account {
     /// assigned). Empty or whitespace-only notes are stored as `None`.
     pub fn set_note(&mut self, tx_id: &str, note: Option<String>) -> Result<(), AssignError> {
         self.port.set_transaction_note(tx_id, normalize_note(note))
+    }
+
+    /// Moves `amount` from one envelope to another (Phase 5).
+    ///
+    /// Validate-then-mutate, all-or-nothing: endpoint distinctness, strict
+    /// positivity, envelope existence, attribution, and balance overflow are
+    /// all checked before any state changes, so a refused transfer leaves the
+    /// account exactly as it was. On success a canonical `EnvelopeTransfer`
+    /// record keyed by the generated id (`transfer:<unix>-<n>`) is inserted,
+    /// both balances move with checked arithmetic (they may go negative — the
+    /// schema allows it and no sufficiency rule is enforced), and both
+    /// transaction indexes gain the id, re-sorted by `(date, id)`.
+    /// `performed_by` is `None` for anonymous transfers; the account does not
+    /// save — the caller decides when to persist.
+    pub fn transfer_between_envelopes(
+        &mut self,
+        from_envelope_id: &str,
+        to_envelope_id: &str,
+        amount: Money,
+        performed_by: Option<&str>,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<String, operation::OperationError> {
+        // ---- validation (no mutation yet) ----
+        if from_envelope_id == to_envelope_id {
+            return Err(operation::OperationError::SameEnvelope);
+        }
+        if amount.minor_units() <= 0 {
+            return Err(operation::OperationError::NonPositiveAmount);
+        }
+        let vopes = self.port.view_vopes();
+        let from_name = vopes
+            .get(from_envelope_id)
+            .ok_or_else(|| {
+                operation::OperationError::UnknownEnvelope(from_envelope_id.to_string())
+            })?
+            .name
+            .clone();
+        let to_name = vopes
+            .get(to_envelope_id)
+            .ok_or_else(|| {
+                operation::OperationError::UnknownEnvelope(to_envelope_id.to_string())
+            })?
+            .name
+            .clone();
+        if let Some(user) = performed_by {
+            if !self.users.contains_key(user) {
+                return Err(operation::OperationError::UnknownUser(user.to_string()));
+            }
+        }
+
+        // ---- mutate ----
+        let tx_id = self.next_generated_id("transfer", now);
+        let transfer = transaction::EnvelopeTransfer {
+            date: now.date_naive(),
+            description: format!("Transfer: {} -> {}", from_name, to_name),
+            amount,
+            from_envelope_id: from_envelope_id.to_string(),
+            to_envelope_id: to_envelope_id.to_string(),
+            performed_by: performed_by.map(str::to_string),
+            performed_at: now.to_rfc3339(),
+            note: normalize_note(note),
+        };
+        self.port
+            .apply_envelope_transfer(tx_id.clone(), transfer)?;
+        Ok(tx_id)
+    }
+
+    /// Applies a signed balance correction to one envelope (Phase 5).
+    ///
+    /// Same validate-then-mutate discipline as
+    /// [`Self::transfer_between_envelopes`]: the delta must be non-zero (it
+    /// is signed — negative values reduce the balance), the envelope must
+    /// exist, and attribution must be a known user when given. On success a
+    /// canonical `BalanceAdjustment` record keyed by the generated id
+    /// (`adjust:<unix>-<n>`) is inserted, the delta is applied to the
+    /// persisted balance with checked arithmetic, and the envelope's
+    /// transaction index gains the id. The account does not save.
+    pub fn adjust_envelope_balance(
+        &mut self,
+        envelope_id: &str,
+        delta: Money,
+        performed_by: Option<&str>,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<String, operation::OperationError> {
+        // ---- validation (no mutation yet) ----
+        if delta.minor_units() == 0 {
+            return Err(operation::OperationError::ZeroDelta);
+        }
+        let name = self
+            .port
+            .view_vopes()
+            .get(envelope_id)
+            .ok_or_else(|| {
+                operation::OperationError::UnknownEnvelope(envelope_id.to_string())
+            })?
+            .name
+            .clone();
+        if let Some(user) = performed_by {
+            if !self.users.contains_key(user) {
+                return Err(operation::OperationError::UnknownUser(user.to_string()));
+            }
+        }
+
+        // ---- mutate ----
+        let tx_id = self.next_generated_id("adjust", now);
+        let adjustment = transaction::BalanceAdjustment {
+            date: now.date_naive(),
+            description: format!("Balance adjustment: {}", name),
+            amount: delta,
+            envelope_id: envelope_id.to_string(),
+            performed_by: performed_by.map(str::to_string),
+            performed_at: now.to_rfc3339(),
+            note: normalize_note(note),
+        };
+        self.port
+            .apply_balance_adjustment(tx_id.clone(), adjustment)?;
+        Ok(tx_id)
+    }
+
+    /// Phase 5: allocates the next free generated id `<prefix>:<unix>-<n>`
+    /// for a record created at `now`. `n` starts at 1 and increments until
+    /// the key is unused anywhere in the account (canonical map, Ignore
+    /// bucket, or pending queue), so two operations in the same second never
+    /// collide. Terminates because every existing key is finite.
+    fn next_generated_id(&self, prefix: &str, now: DateTime<Utc>) -> String {
+        let unix = now.timestamp();
+        let mut n: i64 = 1;
+        loop {
+            let candidate = format!("{}:{}-{}", prefix, unix, n);
+            if !self.port.contains_transaction(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
     }
 
     /// Registers a user. The id must be non-empty and unique; `username` and

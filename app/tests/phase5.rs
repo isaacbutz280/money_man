@@ -756,3 +756,370 @@ fn balance_identity_includes_transfer_and_adjustment_terms() {
     assert_balance_identity(&acc, "transfer + adjustment terms");
     let _ = std::fs::remove_dir_all(&dir);
 }
+// ---- Step 2: transfer and adjustment operations -------------------------
+
+use app::operation::OperationError;
+use chrono::{DateTime, TimeZone, Utc};
+
+fn fixed_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2024, 3, 1, 12, 0, 0).unwrap()
+}
+
+/// An envelope with an explicit opening balance, so the balance identity
+/// (`persisted == opening + terms`) holds after runtime operations.
+fn envelope_json_open(name: &str, budget: i64, actual: i64, opening: i64, tx_ids: &[&str]) -> String {
+    let ids: Vec<String> = tx_ids.iter().map(|id| format!("\"{id}\"")).collect();
+    format!(
+        r#"{{"name":"{name}","budget_minor":{budget},"actual_amount_minor":{actual},"opening_balance_minor":{opening},"transaction_ids":[{ids}]}}"#,
+        name = name,
+        budget = budget,
+        actual = actual,
+        opening = opening,
+        ids = ids.join(",")
+    )
+}
+
+fn op_envelopes() -> String {
+    format!(
+        r#"{{"groceries":{},"gas":{}}}"#,
+        envelope_json_open("Groceries", 40000, 40000, 40000, &[]),
+        envelope_json_open("Gas", 15000, 5000, 5000, &[])
+    )
+}
+
+fn op_users() -> &'static str {
+    r#"{"alice":{"username":"alice","display_name":"Alice"}}"#
+}
+
+#[test]
+fn transfer_operation_moves_balances_indexes_and_persists() {
+    let dir = temp_dir("transfer_op");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    assert_clean(&acc);
+
+    let tx_id = acc
+        .transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(2000),
+            Some("alice"),
+            Some("  Rent share  ".to_string()),
+            now,
+        )
+        .expect("transfer must succeed");
+    assert!(
+        tx_id.starts_with(&format!("transfer:{}-", now.timestamp())),
+        "generated id: {tx_id}"
+    );
+    let (unix, n) =
+        app::transaction::parse_generated_id("transfer", &tx_id).expect("generated id parses");
+    assert_eq!(unix, now.timestamp());
+    assert_eq!(n, 1);
+
+    let tx = acc.get_transaction(&tx_id).expect("tx exists");
+    match tx {
+        Transaction::EnvelopeTransfer(t) => {
+            assert_eq!(t.date.to_string(), "2024-03-01");
+            assert_eq!(t.description, "Transfer: Groceries -> Gas");
+            assert_eq!(t.amount, Money::from_minor_units(2000));
+            assert_eq!(t.from_envelope_id, "groceries");
+            assert_eq!(t.to_envelope_id, "gas");
+            assert_eq!(t.performed_by, Some("alice".to_string()));
+            assert_eq!(t.performed_at, now.to_rfc3339());
+            assert_eq!(t.note, Some("Rent share".to_string()));
+        }
+        other => panic!("expected a transfer, got {:?}", other),
+    }
+
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(38000)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(7000));
+    assert!(vopes["groceries"].transaction_ids.contains(&tx_id));
+    assert!(vopes["gas"].transaction_ids.contains(&tx_id));
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "after transfer");
+
+    // Persistence round-trip: reopen from disk, still clean, balances kept.
+    let other = temp_dir("transfer_op_reopen");
+    let dest = other.join("acc.json");
+    acc.save_as(&dest).expect("save");
+    let reopened = Account::open(dest).expect("reopen");
+    assert_clean(&reopened);
+    assert_eq!(
+        reopened.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(38000)
+    );
+    assert_eq!(
+        reopened.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(7000)
+    );
+    assert!(reopened.get_transaction(&tx_id).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn transfer_operation_anonymous_without_note() {
+    let dir = temp_dir("transfer_anon");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let tx_id = acc
+        .transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(100),
+            None,
+            None,
+            now,
+        )
+        .expect("anonymous transfer must succeed");
+    match acc.get_transaction(&tx_id).expect("tx exists") {
+        Transaction::EnvelopeTransfer(t) => {
+            assert_eq!(t.performed_by, None);
+            assert_eq!(t.note, None);
+            assert_eq!(t.performed_at, now.to_rfc3339());
+        }
+        other => panic!("expected a transfer, got {:?}", other),
+    }
+    assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transfer_operation_refusals_leave_state_untouched() {
+    let dir = temp_dir("transfer_refuse");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let amount = Money::from_minor_units(2000);
+
+    assert_eq!(
+        acc.transfer_between_envelopes("groceries", "groceries", amount, None, None, now),
+        Err(OperationError::SameEnvelope)
+    );
+    assert_eq!(
+        acc.transfer_between_envelopes("groceries", "gas", Money::from_minor_units(0), None, None, now),
+        Err(OperationError::NonPositiveAmount)
+    );
+    assert_eq!(
+        acc.transfer_between_envelopes("groceries", "gas", Money::from_minor_units(-500), None, None, now),
+        Err(OperationError::NonPositiveAmount)
+    );
+    assert_eq!(
+        acc.transfer_between_envelopes("nope", "gas", amount, None, None, now),
+        Err(OperationError::UnknownEnvelope("nope".to_string()))
+    );
+    assert_eq!(
+        acc.transfer_between_envelopes("groceries", "nope", amount, None, None, now),
+        Err(OperationError::UnknownEnvelope("nope".to_string()))
+    );
+    // The Ignore bucket never participates.
+    assert_eq!(
+        acc.transfer_between_envelopes("groceries", "system:ignore", amount, None, None, now),
+        Err(OperationError::UnknownEnvelope("system:ignore".to_string()))
+    );
+    assert_eq!(
+        acc.transfer_between_envelopes("groceries", "gas", amount, Some("bob"), None, now),
+        Err(OperationError::UnknownUser("bob".to_string()))
+    );
+
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(5000));
+    assert!(vopes["groceries"].transaction_ids.is_empty());
+    assert!(vopes["gas"].transaction_ids.is_empty());
+    assert!(acc.get_portfolio().view_transactions().is_empty());
+    assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transfer_operation_same_second_ids_increment() {
+    let dir = temp_dir("transfer_ids");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let first = acc
+        .transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(2000),
+            None,
+            None,
+            now,
+        )
+        .expect("first transfer");
+    let second = acc
+        .transfer_between_envelopes(
+            "gas",
+            "groceries",
+            Money::from_minor_units(1000),
+            None,
+            None,
+            now,
+        )
+        .expect("second transfer");
+    assert_ne!(first, second);
+    assert!(first.ends_with("-1"), "first id: {first}");
+    assert!(second.ends_with("-2"), "second id: {second}");
+
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(39000)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(6000));
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "two same-second transfers");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transfer_operation_may_push_balance_negative() {
+    let dir = temp_dir("transfer_negative");
+    let now = fixed_now();
+    let envelopes = format!(
+        r#"{{"groceries":{},"gas":{}}}"#,
+        envelope_json_open("Groceries", 40000, 500, 500, &[]),
+        envelope_json_open("Gas", 15000, 0, 0, &[])
+    );
+    let mut acc = open_ok(&dir, &account_json(op_users(), &envelopes, "{}", "[]"));
+    acc.transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(2000),
+            None,
+            None,
+            now,
+        )
+        .expect("transfer must succeed without a sufficiency rule");
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(-1500)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(2000));
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "negative balance after transfer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adjustment_operation_signed_deltas_and_persists() {
+    let dir = temp_dir("adjust_op");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+
+    let first = acc
+        .adjust_envelope_balance(
+            "groceries",
+            Money::from_minor_units(-2500),
+            Some("alice"),
+            Some("  Fix  ".to_string()),
+            now,
+        )
+        .expect("negative adjustment must succeed");
+    let second = acc
+        .adjust_envelope_balance(
+            "groceries",
+            Money::from_minor_units(1000),
+            None,
+            None,
+            now,
+        )
+        .expect("positive adjustment must succeed");
+    assert!(first.starts_with(&format!("adjust:{}-", now.timestamp())));
+    assert!(first.ends_with("-1"), "first id: {first}");
+    assert!(second.ends_with("-2"), "second id: {second}");
+
+    let tx = acc.get_transaction(&first).expect("tx exists");
+    match tx {
+        Transaction::BalanceAdjustment(a) => {
+            assert_eq!(a.date.to_string(), "2024-03-01");
+            assert_eq!(a.description, "Balance adjustment: Groceries");
+            assert_eq!(a.amount, Money::from_minor_units(-2500));
+            assert_eq!(a.envelope_id, "groceries");
+            assert_eq!(a.performed_by, Some("alice".to_string()));
+            assert_eq!(a.performed_at, now.to_rfc3339());
+            assert_eq!(a.note, Some("Fix".to_string()));
+        }
+        other => panic!("expected an adjustment, got {:?}", other),
+    }
+
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(38500)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(5000));
+    assert!(vopes["groceries"].transaction_ids.contains(&first));
+    assert!(vopes["groceries"].transaction_ids.contains(&second));
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "after adjustments");
+
+    // Adjustments may also push the balance negative.
+    acc.adjust_envelope_balance(
+            "groceries",
+            Money::from_minor_units(-100000),
+            None,
+            None,
+            now,
+        )
+        .expect("deep negative adjustment");
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(-61500)
+    );
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "negative balance after adjustment");
+
+    let other = temp_dir("adjust_op_reopen");
+    let dest = other.join("acc.json");
+    acc.save_as(&dest).expect("save");
+    let reopened = Account::open(dest).expect("reopen");
+    assert_clean(&reopened);
+    assert_eq!(
+        reopened.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(-61500)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn adjustment_operation_refusals_leave_state_untouched() {
+    let dir = temp_dir("adjust_refuse");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+
+    assert_eq!(
+        acc.adjust_envelope_balance("groceries", Money::from_minor_units(0), None, None, now),
+        Err(OperationError::ZeroDelta)
+    );
+    assert_eq!(
+        acc.adjust_envelope_balance("nope", Money::from_minor_units(500), None, None, now),
+        Err(OperationError::UnknownEnvelope("nope".to_string()))
+    );
+    assert_eq!(
+        acc.adjust_envelope_balance("groceries", Money::from_minor_units(500), Some("bob"), None, now),
+        Err(OperationError::UnknownUser("bob".to_string()))
+    );
+    assert_eq!(
+        acc.adjust_envelope_balance("system:ignore", Money::from_minor_units(500), None, None, now),
+        Err(OperationError::UnknownEnvelope("system:ignore".to_string()))
+    );
+
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    assert!(acc.get_portfolio().view_transactions().is_empty());
+    assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}

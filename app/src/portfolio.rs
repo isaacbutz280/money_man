@@ -36,6 +36,7 @@ use crate::{
     assign::{AssignError, AssignPlan},
     envelope,
     money::Money,
+    operation::OperationError,
     transaction,
     undo::{self, UndoError},
     vope,
@@ -396,6 +397,84 @@ impl Portfolio {
         if self.undo_stack.len() > 50 {
             self.undo_stack.remove(0);
         }
+    }
+
+    /// Phase 5: records an envelope transfer — inserts the canonical record,
+    /// moves `amount` from the sender's persisted balance to the receiver's,
+    /// and appends the id to both transaction indexes.
+    ///
+    /// All-or-nothing: both balance moves are computed with checked
+    /// arithmetic BEFORE anything is mutated, so a transfer that would
+    /// overflow leaves both balances exactly as they were. Callers validate
+    /// endpoint distinctness, amount sign, envelope existence and attribution
+    /// first. Balances may go negative (the schema allows it); no sufficiency
+    /// rule is enforced.
+    pub(crate) fn apply_envelope_transfer(
+        &mut self,
+        tx_id: String,
+        tx: transaction::EnvelopeTransfer,
+    ) -> Result<(), OperationError> {
+        let amount = tx.amount;
+        let from_id = tx.from_envelope_id.clone();
+        let to_id = tx.to_envelope_id.clone();
+
+        // Compute both moves first (immutable borrows); refuse before mutating.
+        let from_new = self
+            .envelopes
+            .get(&from_id)
+            .ok_or_else(|| OperationError::UnknownEnvelope(from_id.clone()))?
+            .actual_amount
+            .checked_sub(&amount)
+            .ok_or(OperationError::Overflow)?;
+        let to_new = self
+            .envelopes
+            .get(&to_id)
+            .ok_or_else(|| OperationError::UnknownEnvelope(to_id.clone()))?
+            .actual_amount
+            .checked_add(&amount)
+            .ok_or(OperationError::Overflow)?;
+
+        self.transactions
+            .insert(tx_id.clone(), transaction::Transaction::EnvelopeTransfer(tx));
+        if let Some(env) = self.envelopes.get_mut(&from_id) {
+            env.actual_amount = from_new;
+            env.transaction_ids.push(tx_id.clone());
+        }
+        if let Some(env) = self.envelopes.get_mut(&to_id) {
+            env.actual_amount = to_new;
+            env.transaction_ids.push(tx_id);
+        }
+        self.sort_transaction_ids(&from_id);
+        self.sort_transaction_ids(&to_id);
+        Ok(())
+    }
+
+    /// Phase 5: records a balance adjustment — inserts the canonical record,
+    /// applies the signed delta to the envelope's persisted balance, and
+    /// appends the id to the envelope's transaction index. Same
+    /// compute-before-mutate discipline as [`Self::apply_envelope_transfer`].
+    pub(crate) fn apply_balance_adjustment(
+        &mut self,
+        tx_id: String,
+        tx: transaction::BalanceAdjustment,
+    ) -> Result<(), OperationError> {
+        let env_id = tx.envelope_id.clone();
+        let new_balance = self
+            .envelopes
+            .get(&env_id)
+            .ok_or_else(|| OperationError::UnknownEnvelope(env_id.clone()))?
+            .actual_amount
+            .checked_add(&tx.amount)
+            .ok_or(OperationError::Overflow)?;
+
+        self.transactions
+            .insert(tx_id.clone(), transaction::Transaction::BalanceAdjustment(tx));
+        if let Some(env) = self.envelopes.get_mut(&env_id) {
+            env.actual_amount = new_balance;
+            env.transaction_ids.push(tx_id);
+        }
+        self.sort_transaction_ids(&env_id);
+        Ok(())
     }
 
     /// The lifecycle state of a canonical transaction, derived from the
