@@ -1607,3 +1607,159 @@ fn envelope_history_reflects_runtime_operations() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Step 5: stress ---------------------------------------------------------
+
+/// Assert both envelopes' persisted balances equal the expected minor units.
+fn assert_balances(acc: &Account, groc: i64, gas: i64, context: &str) {
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(groc),
+        "groceries ({context})"
+    );
+    assert_eq!(
+        vopes["gas"].actual_amount,
+        Money::from_minor_units(gas),
+        "gas ({context})"
+    );
+}
+
+#[test]
+fn stress_operations_and_undos_maintain_invariants() {
+    let dir = temp_dir("stress");
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+
+    // Deterministic LCG (no rand dependency).
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut rnd = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+
+    let base = fixed_now();
+    // Local expectations in minor units, and a local mirror of the undo
+    // stack: (transaction_id, groceries_delta, gas_delta), LIFO.
+    let mut groc: i64 = 40000;
+    let mut gas: i64 = 5000;
+    let mut stack: Vec<(String, i64, i64)> = Vec::new();
+    let mut undos = 0usize;
+    let mut evicted = 0usize;
+
+    for _ in 0..80 {
+        // One operation per round: forward transfer, backward transfer, or
+        // adjustment; kind, sign, envelope, actor and timestamp from the LCG.
+        let kind = (rnd() % 3) as u32;
+        let magnitude = 1 + (rnd() % 5000) as i64;
+        let amount = Money::from_minor_units(magnitude);
+        let performed_by = if rnd() % 2 == 0 {
+            Some("alice")
+        } else {
+            None
+        };
+        let now = base + chrono::TimeDelta::seconds((rnd() % 86400) as i64);
+        let (tx_id, dg, dag) = match kind {
+            0 => {
+                let id = acc
+                    .transfer_between_envelopes(
+                        "groceries",
+                        "gas",
+                        amount,
+                        performed_by,
+                        None,
+                        now,
+                    )
+                    .expect("transfer forward");
+                (id, -magnitude, magnitude)
+            }
+            1 => {
+                let id = acc
+                    .transfer_between_envelopes(
+                        "gas",
+                        "groceries",
+                        amount,
+                        performed_by,
+                        None,
+                        now,
+                    )
+                    .expect("transfer backward");
+                (id, magnitude, -magnitude)
+            }
+            _ => {
+                let negative = rnd() % 2 == 0;
+                let delta = if negative {
+                    magnitude.checked_neg().expect("neg")
+                } else {
+                    magnitude
+                };
+                let env = if rnd() % 2 == 0 { "groceries" } else { "gas" };
+                let id = acc
+                    .adjust_envelope_balance(
+                        env,
+                        Money::from_minor_units(delta),
+                        performed_by,
+                        None,
+                        now,
+                    )
+                    .expect("adjustment");
+                if env == "groceries" {
+                    (id, delta, 0)
+                } else {
+                    (id, 0, delta)
+                }
+            }
+        };
+        groc = groc.checked_add(dg).expect("counter");
+        gas = gas.checked_add(dag).expect("counter");
+        stack.push((tx_id, dg, dag));
+        // Mirror the production 50-entry cap: the oldest entry is evicted.
+        // Evicted operations stay applied; only their undoability is lost.
+        while stack.len() > 50 {
+            stack.remove(0);
+            evicted += 1;
+        }
+        assert_balances(&acc, groc, gas, "after operation");
+        assert_clean(&acc);
+
+        // Occasionally undo the most recent operation (LIFO).
+        if rnd() % 4 == 0 && !stack.is_empty() {
+            let (tx_id, dg, dag) = stack.pop().expect("local stack");
+            let outcome = acc.undo_last().expect("undo");
+            assert_eq!(outcome.transaction_id, tx_id);
+            assert_eq!(outcome.restored_state, None);
+            groc = groc.checked_sub(dg).expect("counter");
+            gas = gas.checked_sub(dag).expect("counter");
+            undos += 1;
+            assert_balances(&acc, groc, gas, "after undo");
+            assert_clean(&acc);
+        }
+    }
+    assert_eq!(
+        stack.len(),
+        80 - undos - evicted,
+        "mirror stays in sync with the production stack"
+    );
+
+    // Undo everything still undoable. Balances equal the locally tracked
+    // effects (evicted operations stay applied); only their records remain.
+    while let Some((tx_id, dg, dag)) = stack.pop() {
+        let outcome = acc.undo_last().expect("undo");
+        assert_eq!(outcome.transaction_id, tx_id);
+        groc = groc.checked_sub(dg).expect("counter");
+        gas = gas.checked_sub(dag).expect("counter");
+        undos += 1;
+    }
+    assert_balances(&acc, groc, gas, "final");
+    assert_eq!(
+        acc.get_portfolio().view_transactions().len(),
+        evicted,
+        "only evicted operations' records remain"
+    );
+    assert!(acc.get_portfolio().view_undo_stack().is_empty());
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "after full unwind");
+    assert!(undos >= 5, "the stress run actually exercised undo: {undos}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
