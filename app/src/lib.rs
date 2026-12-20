@@ -19,6 +19,7 @@ use std::{
 pub mod assign;
 pub mod envelope;
 pub mod fingerprint;
+pub mod history;
 pub mod import;
 pub mod legacy;
 pub mod migration;

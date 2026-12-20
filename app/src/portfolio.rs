@@ -35,6 +35,7 @@
 use crate::{
     assign::{AssignError, AssignPlan},
     envelope,
+    history::{HistoryError, HistoryKind, HistoryRow},
     money::Money,
     operation::OperationError,
     transaction,
@@ -1395,6 +1396,81 @@ impl Portfolio {
             out.push(t.clone());
         }
         Ok(out)
+    }
+
+    /// Phase 5: the envelope's history as display-ready rows, in
+    /// `(date, id)` order (the order [`Self::sort_transaction_ids`] keeps
+    /// the index in). Each row carries its signed balance impact on the
+    /// queried envelope and a running balance; on validation-clean files the
+    /// last row's `balance_after` equals the envelope's persisted
+    /// `actual_amount`. Exact, case-sensitive envelope id lookup. The Ignore
+    /// bucket is not an envelope and is not covered.
+    pub fn envelope_history(
+        &self,
+        envelope_id: &str,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
+        let env = self
+            .envelopes
+            .get(envelope_id)
+            .ok_or_else(|| HistoryError::UnknownEnvelope(envelope_id.to_string()))?;
+        let mut rows = Vec::with_capacity(env.transaction_ids.len());
+        let mut balance = env.opening_balance_minor;
+        for id in &env.transaction_ids {
+            let tx = self.transactions.get(id).ok_or_else(|| {
+                HistoryError::DanglingReference {
+                    transaction_id: id.clone(),
+                    envelope_id: envelope_id.to_string(),
+                }
+            })?;
+            let (kind, date, description, amount) = match tx {
+                transaction::Transaction::Bank(bank) => {
+                    let alloc = bank
+                        .allocations
+                        .get(envelope_id)
+                        .ok_or_else(|| HistoryError::DanglingReference {
+                            transaction_id: id.clone(),
+                            envelope_id: envelope_id.to_string(),
+                        })?;
+                    (
+                        HistoryKind::Bank,
+                        bank.date,
+                        bank.description.clone(),
+                        alloc.amount,
+                    )
+                }
+                transaction::Transaction::EnvelopeTransfer(t) => {
+                    // A clean file indexes a transfer only under the
+                    // envelopes it touches; `else` is the receiving side.
+                    let amount = if t.from_envelope_id == envelope_id {
+                        t.amount.checked_neg().ok_or(HistoryError::Overflow)?
+                    } else {
+                        t.amount
+                    };
+                    (
+                        HistoryKind::Transfer,
+                        t.date,
+                        t.description.clone(),
+                        amount,
+                    )
+                }
+                transaction::Transaction::BalanceAdjustment(t) => (
+                    HistoryKind::Adjustment,
+                    t.date,
+                    t.description.clone(),
+                    t.amount,
+                ),
+            };
+            balance = balance.checked_add(&amount).ok_or(HistoryError::Overflow)?;
+            rows.push(HistoryRow {
+                transaction_id: id.clone(),
+                kind,
+                date,
+                description,
+                amount,
+                balance_after: balance,
+            });
+        }
+        Ok(rows)
     }
 
     pub fn sort_vope(&mut self) {

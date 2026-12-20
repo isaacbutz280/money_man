@@ -1465,3 +1465,145 @@ fn peek_undo_returns_none_for_phase5_entries() {
     assert!(acc.peek_undo().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Step 4: envelope history query ---------------------------------------
+
+use app::history::{HistoryError, HistoryKind};
+
+#[test]
+fn envelope_history_rows_reconcile_with_persisted_balance() {
+    let dir = temp_dir("history_reconcile");
+    let bank_date = chrono::NaiveDate::from_ymd_opt(2024, 2, 1).expect("date");
+    let bank_amount = Money::from_minor_units(-1500);
+    let bank_id = app::fingerprint::transaction_id(bank_date, "Store run", bank_amount);
+    let tx_id = "transfer:1700000000-1"; // 2024-03-01, groceries -> gas, 2000
+    let adj_id = "adjust:1700000001-1"; // 2024-03-02, groceries +500
+    // groceries: opening 40000 - 1500 - 2000 + 500 = 37000.
+    // gas: opening 5000 + 2000 = 7000.
+    let bank_json = r#"{"type":"bank","date":"2024-02-01","description":"Store run","amount_minor":-1500,"note":null,"allocations":{"groceries":{"amount_minor":-1500,"assigned_by":null,"assigned_at":null}}}"#;
+    let json = account_json(
+        "{}",
+        &format!(
+            r#"{{"groceries":{},"gas":{}}}"#,
+            envelope_json_open("Groceries", 40000, 37000, 40000, &[&bank_id, tx_id, adj_id]),
+            envelope_json_open("Gas", 15000, 7000, 5000, &[tx_id])
+        ),
+        &format!(
+            r#"{{"{bank_id}":{bank},"{tx_id}":{tx},"{adj_id}":{adj}}}"#,
+            bank_id = bank_id,
+            bank = bank_json,
+            tx_id = tx_id,
+            tx = transfer_json("2024-03-01", "Shift", 2000, "groceries", "gas", None),
+            adj_id = adj_id,
+            adj = adjustment_json("2024-03-02", "Correction", 500, "groceries", None)
+        ),
+        "[]",
+    );
+    let acc = open_ok(&dir, &json);
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "history fixture");
+
+    let port = acc.get_portfolio();
+    let rows = port.envelope_history("groceries").expect("groceries history");
+    assert_eq!(rows.len(), 3);
+    // (date, id) order: bank, transfer, adjustment.
+    assert_eq!(rows[0].transaction_id, bank_id);
+    assert_eq!(rows[0].kind, HistoryKind::Bank);
+    assert_eq!(rows[0].date.to_string(), "2024-02-01");
+    assert_eq!(rows[0].description, "Store run");
+    assert_eq!(rows[0].amount, Money::from_minor_units(-1500));
+    assert_eq!(rows[0].balance_after, Money::from_minor_units(38500));
+    assert_eq!(rows[1].transaction_id, tx_id);
+    assert_eq!(rows[1].kind, HistoryKind::Transfer);
+    // Outflow from the queried envelope is negative.
+    assert_eq!(rows[1].amount, Money::from_minor_units(-2000));
+    assert_eq!(rows[1].balance_after, Money::from_minor_units(36500));
+    assert_eq!(rows[2].transaction_id, adj_id);
+    assert_eq!(rows[2].kind, HistoryKind::Adjustment);
+    assert_eq!(rows[2].amount, Money::from_minor_units(500));
+    assert_eq!(rows[2].balance_after, Money::from_minor_units(37000));
+    // The last row reconciles with the persisted balance.
+    assert_eq!(
+        rows.last().expect("rows").balance_after,
+        port.view_vopes()["groceries"].actual_amount
+    );
+
+    // The receiving side sees the transfer as an inflow.
+    let gas_rows = port.envelope_history("gas").expect("gas history");
+    assert_eq!(gas_rows.len(), 1);
+    assert_eq!(gas_rows[0].transaction_id, tx_id);
+    assert_eq!(gas_rows[0].kind, HistoryKind::Transfer);
+    assert_eq!(gas_rows[0].amount, Money::from_minor_units(2000));
+    assert_eq!(gas_rows[0].balance_after, Money::from_minor_units(7000));
+    assert_eq!(
+        gas_rows.last().expect("rows").balance_after,
+        port.view_vopes()["gas"].actual_amount
+    );
+
+    // Unknown envelope; the Ignore bucket is not an envelope.
+    let err = port
+        .envelope_history("nope")
+        .expect_err("unknown envelope must fail");
+    assert_eq!(err, HistoryError::UnknownEnvelope("nope".to_string()));
+    let err = port
+        .envelope_history("system:ignore")
+        .expect_err("ignore bucket is not an envelope");
+    assert!(matches!(err, HistoryError::UnknownEnvelope(_)));
+
+    // Kind display strings.
+    assert_eq!(HistoryKind::Bank.to_string(), "bank");
+    assert_eq!(HistoryKind::Transfer.to_string(), "transfer");
+    assert_eq!(HistoryKind::Adjustment.to_string(), "adjustment");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn envelope_history_reflects_runtime_operations() {
+    let dir = temp_dir("history_runtime");
+    let now = fixed_now();
+    let later = chrono::Utc.with_ymd_and_hms(2024, 3, 2, 12, 0, 0).unwrap();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let tx_id = acc
+        .transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(2000),
+            Some("alice"),
+            None,
+            now,
+        )
+        .expect("transfer");
+    let adj_id = acc
+        .adjust_envelope_balance("gas", Money::from_minor_units(-1000), None, None, later)
+        .expect("adjustment");
+    assert_clean(&acc);
+
+    let port = acc.get_portfolio();
+    let rows = port.envelope_history("gas").expect("gas history");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].transaction_id, tx_id);
+    assert_eq!(rows[0].kind, HistoryKind::Transfer);
+    assert_eq!(rows[0].description, "Transfer: Groceries -> Gas");
+    assert_eq!(rows[0].amount, Money::from_minor_units(2000));
+    assert_eq!(rows[0].balance_after, Money::from_minor_units(7000));
+    assert_eq!(rows[1].transaction_id, adj_id);
+    assert_eq!(rows[1].kind, HistoryKind::Adjustment);
+    assert_eq!(rows[1].description, "Balance adjustment: Gas");
+    assert_eq!(rows[1].amount, Money::from_minor_units(-1000));
+    assert_eq!(rows[1].balance_after, Money::from_minor_units(6000));
+    assert_eq!(
+        rows.last().expect("rows").balance_after,
+        port.view_vopes()["gas"].actual_amount
+    );
+
+    let groc_rows = port
+        .envelope_history("groceries")
+        .expect("groceries history");
+    assert_eq!(groc_rows.len(), 1);
+    assert_eq!(groc_rows[0].amount, Money::from_minor_units(-2000));
+    assert_eq!(
+        groc_rows.last().expect("rows").balance_after,
+        port.view_vopes()["groceries"].actual_amount
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
