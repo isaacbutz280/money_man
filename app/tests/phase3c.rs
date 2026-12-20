@@ -369,3 +369,111 @@ fn archive_report_has_counts_date_range_and_totals() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Step 3: CSV dry-run check ------------------------------------------
+
+/// Writes a small sanitized legacy fixture (single envelope, one description
+/// containing a literal `&amp;`) into `dir` and returns its path.
+fn write_check_fixture(dir: &std::path::Path) -> PathBuf {
+    let json = r#"{
+  "port": {
+    "envelopes": [
+      {
+        "name": "Alpha",
+        "budget": { "amount": 100.0 },
+        "actual_amount": { "amount": -35.0 },
+        "transactions": [
+          "2023-01-05 | Alpha Market | $-10.00",
+          "2023-01-06 | Tom's Hardware &amp; Co | $-20.00",
+          "2023-01-07 | Beta Fuel | $-5.00"
+        ]
+      }
+    ],
+    "ignored": { "name": "Ignore", "budget": { "amount": 0.0 }, "actual_amount": { "amount": 0.0 }, "transactions": [] },
+    "budgeted": { "amount": 100.0 },
+    "holdings": { "amount": -35.0 }
+  },
+  "name": "CheckCsvTest",
+  "date": "Today",
+  "path": "/tmp/moneyman-fixture/acc.json"
+}"#;
+    let path = dir.join("legacy_check.json");
+    std::fs::write(&path, json).expect("write legacy fixture");
+    path
+}
+
+/// Dry-run CSV classification: copied fixture rows (one with extra internal
+/// spaces, one with a literal `&amp;`) are already known; two genuinely new
+/// rows are new; none are possibly-missed (they post-date the newest archived
+/// transaction). A real import then leaves exactly the 2 new rows pending
+/// oldest-first, validation stays clean, and a second import adds nothing.
+#[test]
+fn check_csv_classifies_copied_rows_known_and_new_rows_new() {
+    let dir = temp_dir("check_csv");
+    let src = write_check_fixture(&dir);
+    let dst = dir.join("migrated_acc.json");
+    migrate_legacy_file_with_options(
+        &src,
+        &dst,
+        MigrationOptions {
+            overwrite: false,
+            history: HistoryMode::Archive,
+        },
+    )
+    .expect("migrate archive fixture");
+
+    // 3 copied fixture rows (extra spaces on one, literal `&amp;` on another)
+    // plus 2 genuinely new rows dated after the newest archived date.
+    let csv_path = dir.join("check.csv");
+    std::fs::write(
+        &csv_path,
+        "Date,Description,Amount\n\
+         01/05/2023,Alpha Market,-10.00\n\
+         01/06/2023,Tom's Hardware &amp; Co,-20.00\n\
+         01/07/2023,Beta   Fuel,-5.00\n\
+         01/08/2023,Gamma Store,-7.00\n\
+         01/09/2023,Delta Cafe,-3.00\n",
+    )
+    .expect("write csv");
+
+    let mut acc = Account::open(dst.clone()).expect("open migrated");
+
+    // Dry-run classification (does not mutate or save).
+    let check = app::migration::check_csv_dry_run(&acc, &csv_path).expect("dry run");
+    assert_eq!(check.rows_read, 5);
+    assert_eq!(check.row_errors, 0);
+    assert_eq!(check.already_known, 3, "copied rows should be known");
+    assert_eq!(check.new, 2, "only the two new rows are new");
+    assert_eq!(check.new_date_min.as_deref(), Some("2023-01-08"));
+    assert_eq!(check.new_date_max.as_deref(), Some("2023-01-09"));
+    assert_eq!(check.possibly_missed, 0, "new rows post-date the archive");
+    assert_eq!(acc.pending_ids().len(), 0, "dry run must not mutate");
+
+    // Real import: exactly the 2 new rows land in the pending queue,
+    // oldest-first.
+    let report = acc.import_csv(&csv_path).expect("import");
+    assert_eq!(report.imported, 2);
+    assert_eq!(report.already_known, 3);
+    let pending = acc.pending_ids();
+    assert_eq!(pending.len(), 2);
+    let first = acc
+        .get_transaction(pending[0].as_str())
+        .expect("pending tx")
+        .description();
+    let second = acc
+        .get_transaction(pending[1].as_str())
+        .expect("pending tx")
+        .description();
+    assert_eq!(first, "Gamma Store", "oldest pending first");
+    assert_eq!(second, "Delta Cafe");
+
+    let vreport = app::validation::validate_account(&acc);
+    assert!(vreport.is_clean(), "after import: {vreport}");
+
+    // A second import of the same file adds nothing (everything is known).
+    let report2 = acc.import_csv(&csv_path).expect("re-import");
+    assert_eq!(report2.imported, 0);
+    assert_eq!(acc.pending_ids().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

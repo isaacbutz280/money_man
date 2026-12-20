@@ -60,6 +60,7 @@
 use crate::{
     envelope::{self, Envelope},
     fingerprint,
+    import,
     legacy::{parse_legacy_transaction, LegacyAccount},
     money::{Money, MoneyError},
     portfolio::{IGNORE_BUCKET_NAME, TxState},
@@ -84,19 +85,14 @@ use std::{
 ///   ignore bucket and preserves each envelope's stored balance/budget as its
 ///   opening balance, so re-importing the old bank CSVs classifies every row
 ///   as already known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HistoryMode {
     /// Preserve legacy allocation shares (default).
+    #[default]
     Preserve,
     /// Archive all transactions into the ignore bucket; envelopes keep their
     /// stored balances as opening balances.
     Archive,
-}
-
-impl Default for HistoryMode {
-    fn default() -> Self {
-        HistoryMode::Preserve
-    }
 }
 
 /// Options controlling a legacy migration.
@@ -1603,4 +1599,76 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
+}
+
+/// Dry-run classification of one bank CSV against an (already migrated)
+/// account. Mirrors the Phase 3 import classification
+/// ([`crate::Account::import_csv`]) **without mutating or saving anything**:
+/// every usable row is fingerprinted and checked against the account's known
+/// transactions (canonical collection, Ignore bucket, or pending queue).
+/// In-file duplicates follow the same first-occurrence-wins rule as the real
+/// import. Nothing here prints transaction descriptions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CsvCheck {
+    /// Data rows seen (header excluded): `rows_read == parsed + row_errors`.
+    pub rows_read: usize,
+    /// Rejected rows (bad date/amount/column count/empty description).
+    pub row_errors: usize,
+    /// Rows whose fingerprint id the account already knows.
+    pub already_known: usize,
+    /// Rows that would be newly imported (catalogued as pending).
+    pub new: usize,
+    /// Earliest date among the new rows (ISO `YYYY-MM-DD`), if any.
+    pub new_date_min: Option<String>,
+    /// Latest date among the new rows (ISO `YYYY-MM-DD`), if any.
+    pub new_date_max: Option<String>,
+    /// New rows dated on or before the newest known transaction date. These
+    /// are "possibly missed matches": they fall inside the period the
+    /// archived data covers but were not matched to an existing record (e.g.
+    /// a description the fingerprint treats as different).
+    pub possibly_missed: usize,
+}
+
+/// Dry-run: classify every row of `csv_path` against `account` without
+/// saving. Only a genuinely unreadable file is a top-level error; row-level
+/// problems are counted in [`CsvCheck::row_errors`].
+pub fn check_csv_dry_run(
+    account: &Account,
+    csv_path: &Path,
+) -> Result<CsvCheck, import::ImportError> {
+    let parsed = import::parse_bank_csv_path(csv_path)?;
+    let port = account.get_portfolio();
+    // Cutoff for "possibly missed matches": the newest known transaction date.
+    let newest_known = port.view_transactions().values().map(|t| t.date()).max();
+
+    let mut result = CsvCheck {
+        rows_read: parsed.rows.len() + parsed.errors.len(),
+        row_errors: parsed.errors.len(),
+        ..Default::default()
+    };
+    let mut seen_in_file: HashSet<String> = HashSet::new();
+    let mut new_min: Option<chrono::NaiveDate> = None;
+    let mut new_max: Option<chrono::NaiveDate> = None;
+    for row in &parsed.rows {
+        let id = fingerprint::transaction_id(row.date, &row.description, row.amount);
+        // In-file duplicates: the first occurrence wins (matches real import).
+        if !seen_in_file.insert(id.clone()) {
+            continue;
+        }
+        if port.contains_transaction(&id) {
+            result.already_known += 1;
+        } else {
+            result.new += 1;
+            new_min = Some(new_min.map_or(row.date, |m| m.min(row.date)));
+            new_max = Some(new_max.map_or(row.date, |m| m.max(row.date)));
+            if let Some(newest) = newest_known {
+                if row.date <= newest {
+                    result.possibly_missed += 1;
+                }
+            }
+        }
+    }
+    result.new_date_min = new_min.map(|d| d.format("%Y-%m-%d").to_string());
+    result.new_date_max = new_max.map(|d| d.format("%Y-%m-%d").to_string());
+    Ok(result)
 }
