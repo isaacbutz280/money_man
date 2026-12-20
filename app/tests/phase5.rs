@@ -662,10 +662,17 @@ fn undo_transfer_placeholder_deserializes_and_validates() {
             from_envelope_id,
             to_envelope_id,
             amount,
+            transaction_id,
+            performed_by,
+            performed_at,
         } => {
             assert_eq!(from_envelope_id, "groceries");
             assert_eq!(to_envelope_id, "gas");
             assert_eq!(*amount, Money::from_minor_units(1000));
+            // Placeholder entries carry no record reference or attribution.
+            assert_eq!(transaction_id, &None);
+            assert_eq!(performed_by, &None);
+            assert_eq!(performed_at, &None);
         }
         other => panic!("expected the transfer placeholder, got {:?}", other),
     }
@@ -1121,5 +1128,340 @@ fn adjustment_operation_refusals_leave_state_untouched() {
     );
     assert!(acc.get_portfolio().view_transactions().is_empty());
     assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Step 3: undo for transfers and adjustments --------------------------
+
+#[test]
+fn undo_transfer_reverts_balances_indexes_and_record() {
+    let dir = temp_dir("undo_transfer");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let tx_id = acc
+        .transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(2000),
+            Some("alice"),
+            None,
+            now,
+        )
+        .expect("transfer must succeed");
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 1);
+
+    let outcome = acc.undo_last().expect("undo must succeed");
+    assert_eq!(outcome.transaction_id, tx_id);
+    // A transfer undo removes the record entirely: no lifecycle state.
+    assert_eq!(outcome.restored_state, None);
+
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(5000));
+    assert!(vopes["groceries"].transaction_ids.is_empty());
+    assert!(vopes["gas"].transaction_ids.is_empty());
+    assert!(acc.get_transaction(&tx_id).is_none());
+    assert!(acc.get_portfolio().view_undo_stack().is_empty());
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "after transfer undo");
+
+    // The popped stack persists across save/reopen.
+    let other = temp_dir("undo_transfer_reopen");
+    let dest = other.join("acc.json");
+    acc.save_as(&dest).expect("save");
+    let reopened = Account::open(dest).expect("reopen");
+    assert_clean(&reopened);
+    assert!(reopened.get_portfolio().view_undo_stack().is_empty());
+    assert_eq!(
+        reopened.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn undo_adjustment_reverts_signed_deltas() {
+    let dir = temp_dir("undo_adjustment");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+
+    let pos = acc
+        .adjust_envelope_balance(
+            "groceries",
+            Money::from_minor_units(5000),
+            Some("alice"),
+            None,
+            now,
+        )
+        .expect("positive adjustment");
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(45000)
+    );
+    let outcome = acc.undo_last().expect("undo positive");
+    assert_eq!(outcome.transaction_id, pos);
+    assert_eq!(outcome.restored_state, None);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    assert!(acc.get_transaction(&pos).is_none());
+
+    let neg = acc
+        .adjust_envelope_balance("gas", Money::from_minor_units(-2000), None, None, now)
+        .expect("negative adjustment");
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(3000)
+    );
+    acc.undo_last().expect("undo negative");
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(5000)
+    );
+    assert!(acc.get_transaction(&neg).is_none());
+    assert!(acc.get_portfolio().view_undo_stack().is_empty());
+    assert_clean(&acc);
+    assert_balance_identity(&acc, "after adjustment undos");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_stack_is_lifo_across_kinds() {
+    let dir = temp_dir("undo_lifo");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let tx_id = acc
+        .transfer_between_envelopes(
+            "groceries",
+            "gas",
+            Money::from_minor_units(2000),
+            None,
+            None,
+            now,
+        )
+        .expect("transfer");
+    let adj_id = acc
+        .adjust_envelope_balance("gas", Money::from_minor_units(-1000), None, None, now)
+        .expect("adjustment");
+    // groceries 38000; gas 5000 + 2000 - 1000 = 6000.
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 2);
+
+    // Top of the stack is the adjustment; undoing it reverts only that.
+    let outcome = acc.undo_last().expect("undo adjustment");
+    assert_eq!(outcome.transaction_id, adj_id);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(7000)
+    );
+    assert!(acc.get_transaction(&tx_id).is_some());
+
+    let outcome = acc.undo_last().expect("undo transfer");
+    assert_eq!(outcome.transaction_id, tx_id);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(5000)
+    );
+    assert!(acc.get_portfolio().view_undo_stack().is_empty());
+    assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_placeholder_transfer_entry_is_unsupported() {
+    let dir = temp_dir("undo_placeholder_unsupported");
+    let json = account_json(
+        "{}",
+        &op_envelopes(),
+        "{}",
+        r#"[{"kind":"transfer","from_envelope_id":"groceries","to_envelope_id":"gas","amount_minor":1000}]"#,
+    );
+    let mut acc = open_ok(&dir, &json);
+    assert_clean(&acc);
+    let err = acc
+        .undo_last()
+        .expect_err("placeholder entry must not be undone");
+    assert_eq!(err, app::undo::UndoError::UnsupportedEntry);
+    // Nothing changed.
+    let vopes = acc.get_portfolio().view_vopes();
+    assert_eq!(
+        vopes["groceries"].actual_amount,
+        Money::from_minor_units(40000)
+    );
+    assert_eq!(vopes["gas"].actual_amount, Money::from_minor_units(5000));
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 1);
+    assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_transfer_entry_pointing_at_adjustment_record_is_unsupported() {
+    let dir = temp_dir("undo_wrong_kind");
+    let adj_id = "adjust:1700000000-1";
+    let json = account_json(
+        "{}",
+        &format!(
+            r#"{{"groceries":{},"gas":{{"name":"Gas","budget_minor":15000,"actual_amount_minor":5000,"opening_balance_minor":5000,"transaction_ids":[]}}}}"#,
+            envelope_json_open("Groceries", 40000, 4500, 4000, &[adj_id])
+        ),
+        &format!(
+            r#"{{"{adj_id}":{}}}"#,
+            adjustment_json("2024-03-01", "Correction", 500, "groceries", None)
+        ),
+        &format!(
+            r#"[{{"kind":"transfer","transaction_id":"{adj_id}","from_envelope_id":"groceries","to_envelope_id":"gas","amount_minor":1000}}]"#
+        ),
+    );
+    let mut acc = open_ok(&dir, &json);
+    assert_clean(&acc);
+    let err = acc
+        .undo_last()
+        .expect_err("transfer entry on an adjustment record must fail");
+    assert_eq!(err, app::undo::UndoError::UnsupportedEntry);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(4500)
+    );
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_transfer_stale_when_record_differs_from_entry() {
+    let dir = temp_dir("undo_stale_transfer");
+    let tx_id = "transfer:1700000000-1";
+    // The record moves 2000; the undo entry claims 3000.
+    let json = account_json(
+        "{}",
+        &format!(
+            r#"{{"groceries":{},"gas":{{"name":"Gas","budget_minor":15000,"actual_amount_minor":7000,"opening_balance_minor":5000,"transaction_ids":["{tx_id}"]}}}}"#,
+            envelope_json_open("Groceries", 40000, 38000, 40000, &[tx_id])
+        ),
+        &format!(
+            r#"{{"{tx_id}":{}}}"#,
+            transfer_json("2024-03-01", "Shift", 2000, "groceries", "gas", None)
+        ),
+        &format!(
+            r#"[{{"kind":"transfer","transaction_id":"{tx_id}","from_envelope_id":"groceries","to_envelope_id":"gas","amount_minor":3000}}]"#
+        ),
+    );
+    let mut acc = open_ok(&dir, &json);
+    assert_clean(&acc);
+    let err = acc
+        .undo_last()
+        .expect_err("stale transfer entry must fail");
+    assert_eq!(err, app::undo::UndoError::StaleUndo);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(38000)
+    );
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_adjustment_stale_when_record_differs_from_entry() {
+    let dir = temp_dir("undo_stale_adjustment");
+    let adj_id = "adjust:1700000000-1";
+    // The record applies +500; the undo entry claims +700.
+    let json = account_json(
+        "{}",
+        &format!(
+            r#"{{"groceries":{},"gas":{{"name":"Gas","budget_minor":15000,"actual_amount_minor":5000,"opening_balance_minor":5000,"transaction_ids":[]}}}}"#,
+            envelope_json_open("Groceries", 40000, 4500, 4000, &[adj_id])
+        ),
+        &format!(
+            r#"{{"{adj_id}":{}}}"#,
+            adjustment_json("2024-03-01", "Correction", 500, "groceries", None)
+        ),
+        &format!(
+            r#"[{{"kind":"adjustment","transaction_id":"{adj_id}","envelope_id":"groceries","amount_minor":700}}]"#
+        ),
+    );
+    let mut acc = open_ok(&dir, &json);
+    assert_clean(&acc);
+    let err = acc
+        .undo_last()
+        .expect_err("stale adjustment entry must fail");
+    assert_eq!(err, app::undo::UndoError::StaleUndo);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(4500)
+    );
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_stack_capped_at_fifty_entries() {
+    let dir = temp_dir("undo_cap");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    let mut last = String::new();
+    for _ in 0..51 {
+        last = acc
+            .transfer_between_envelopes(
+                "groceries",
+                "gas",
+                Money::from_minor_units(2000),
+                None,
+                None,
+                now,
+            )
+            .expect("transfer");
+    }
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 50);
+    // groceries 40000 - 51*2000 = -62000; gas 5000 + 51*2000 = 107000.
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(-62000)
+    );
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(107000)
+    );
+    let outcome = acc.undo_last().expect("undo top");
+    assert_eq!(outcome.transaction_id, last);
+    assert_eq!(acc.get_portfolio().view_undo_stack().len(), 49);
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].actual_amount,
+        Money::from_minor_units(-60000)
+    );
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["gas"].actual_amount,
+        Money::from_minor_units(105000)
+    );
+    assert_clean(&acc);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn peek_undo_returns_none_for_phase5_entries() {
+    let dir = temp_dir("peek_phase5");
+    let now = fixed_now();
+    let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
+    acc.transfer_between_envelopes(
+        "groceries",
+        "gas",
+        Money::from_minor_units(2000),
+        None,
+        None,
+        now,
+    )
+    .expect("transfer");
+    // Phase 5 entries have no lifecycle state; the assignment-only summary
+    // reports nothing rather than guessing.
+    assert!(acc.peek_undo().is_none());
+    acc.adjust_envelope_balance("gas", Money::from_minor_units(500), None, None, now)
+        .expect("adjustment");
+    assert!(acc.peek_undo().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

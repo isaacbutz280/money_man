@@ -496,8 +496,9 @@ impl Account {
         })
     }
 
-    /// Undoes the topmost assignment (Phase 4): all-or-nothing, the entry
-    /// is popped only on success, there is no redo. See `undo` for the
+    /// Undoes the topmost entry (Phase 4 assignments; Phase 5 envelope
+    /// transfers and balance adjustments): all-or-nothing, the entry is
+    /// popped only on success, there is no redo. See `undo` for the
     /// error variants and the staleness rule.
     pub fn undo_last(&mut self) -> Result<undo::UndoOutcome, undo::UndoError> {
         self.port.undo_last_entry()

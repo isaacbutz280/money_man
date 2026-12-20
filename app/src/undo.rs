@@ -12,7 +12,9 @@
 //! recorded "after" state — then nothing changes. Notes are deliberately
 //! not a conflict: a note edited after the operation is restored to the
 //! entry's `before_note` only if the current note still equals the entry's
-//! `after_note`.
+//! `after_note`. Phase 5 transfer/adjustment entries have no lifecycle
+//! state: their staleness check is that the canonical record still exists
+//! and still describes the entry; undoing one removes the record entirely.
 
 use crate::money::Money;
 use crate::portfolio::TxState;
@@ -96,6 +98,8 @@ pub struct UndoSummary {
 pub struct UndoOutcome {
     /// Canonical transaction id that was reverted.
     pub transaction_id: String,
-    /// State the transaction is back in.
-    pub restored_state: TxState,
+    /// State the transaction is back in. `None` for Phase 5 transfer and
+    /// adjustment undos: the canonical record is removed entirely, so there
+    /// is no lifecycle state to restore.
+    pub restored_state: Option<TxState>,
 }

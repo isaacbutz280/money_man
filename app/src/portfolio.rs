@@ -153,13 +153,42 @@ pub enum UndoEntry {
         #[serde(default)]
         before_allocation_details: Option<BTreeMap<String, transaction::EnvelopeAllocation>>,
     },
-    /// Undo a balance transfer between two envelopes.
+    /// Undo a balance transfer between two envelopes. Phase 5 entries carry
+    /// the canonical record id they revert (`transaction_id`) plus
+    /// attribution; placeholder entries from before the operation API carry
+    /// no `transaction_id` and cannot be undone (never guess).
     #[serde(rename = "transfer")]
     Transfer {
         from_envelope_id: String,
         to_envelope_id: String,
         #[serde(rename = "amount_minor")]
         amount: Money,
+        /// Canonical record the entry reverts; missing on pre-Phase-5
+        /// placeholder entries (hence `#[serde(default)]`).
+        #[serde(default)]
+        transaction_id: Option<String>,
+        /// User who performed the transfer; `None` when anonymous.
+        #[serde(default)]
+        performed_by: Option<String>,
+        /// ISO-8601 timestamp of the operation.
+        #[serde(default)]
+        performed_at: Option<String>,
+    },
+    /// Undo a balance adjustment (Phase 5): removes the canonical record and
+    /// reverses the signed delta.
+    #[serde(rename = "adjustment")]
+    Adjustment {
+        transaction_id: String,
+        envelope_id: String,
+        /// Signed delta the record applies (the reversal subtracts it).
+        #[serde(rename = "amount_minor")]
+        amount: Money,
+        /// User who performed the adjustment; `None` when anonymous.
+        #[serde(default)]
+        performed_by: Option<String>,
+        /// ISO-8601 timestamp of the operation.
+        #[serde(default)]
+        performed_at: Option<String>,
     },
 }
 
@@ -434,6 +463,8 @@ impl Portfolio {
             .checked_add(&amount)
             .ok_or(OperationError::Overflow)?;
 
+        let performed_by = tx.performed_by.clone();
+        let performed_at = tx.performed_at.clone();
         self.transactions
             .insert(tx_id.clone(), transaction::Transaction::EnvelopeTransfer(tx));
         if let Some(env) = self.envelopes.get_mut(&from_id) {
@@ -442,10 +473,22 @@ impl Portfolio {
         }
         if let Some(env) = self.envelopes.get_mut(&to_id) {
             env.actual_amount = to_new;
-            env.transaction_ids.push(tx_id);
+            env.transaction_ids.push(tx_id.clone());
         }
         self.sort_transaction_ids(&from_id);
         self.sort_transaction_ids(&to_id);
+
+        self.undo_stack.push(UndoEntry::Transfer {
+            from_envelope_id: from_id,
+            to_envelope_id: to_id,
+            amount,
+            transaction_id: Some(tx_id),
+            performed_by,
+            performed_at: Some(performed_at),
+        });
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
         Ok(())
     }
 
@@ -467,13 +510,27 @@ impl Portfolio {
             .checked_add(&tx.amount)
             .ok_or(OperationError::Overflow)?;
 
+        let performed_by = tx.performed_by.clone();
+        let performed_at = tx.performed_at.clone();
+        let tx_amount = tx.amount;
         self.transactions
             .insert(tx_id.clone(), transaction::Transaction::BalanceAdjustment(tx));
         if let Some(env) = self.envelopes.get_mut(&env_id) {
             env.actual_amount = new_balance;
-            env.transaction_ids.push(tx_id);
+            env.transaction_ids.push(tx_id.clone());
         }
         self.sort_transaction_ids(&env_id);
+
+        self.undo_stack.push(UndoEntry::Adjustment {
+            transaction_id: tx_id,
+            envelope_id: env_id,
+            amount: tx_amount,
+            performed_by,
+            performed_at: Some(performed_at),
+        });
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
         Ok(())
     }
 
@@ -504,6 +561,37 @@ impl Portfolio {
             None => return Err(UndoError::NothingToUndo),
             Some(e) => e.clone(),
         };
+
+        // Phase 5: transfer and adjustment entries revert through their own
+        // paths (no lifecycle state, no allocations). Placeholder transfer
+        // entries without a transaction id fall through to the assignment
+        // match below and are refused as unsupported.
+        match &entry {
+            UndoEntry::Transfer {
+                transaction_id: Some(tx_id),
+                from_envelope_id,
+                to_envelope_id,
+                amount,
+                ..
+            } => {
+                return self.undo_transfer(
+                    tx_id.clone(),
+                    from_envelope_id.clone(),
+                    to_envelope_id.clone(),
+                    *amount,
+                )
+            }
+            UndoEntry::Adjustment {
+                transaction_id,
+                envelope_id,
+                amount,
+                ..
+            } => {
+                return self.undo_adjustment(transaction_id.clone(), envelope_id.clone(), *amount)
+            }
+            _ => {}
+        }
+
         let (
             tx_id,
             before_state,
@@ -695,7 +783,115 @@ impl Portfolio {
         self.undo_stack.pop();
         Ok(undo::UndoOutcome {
             transaction_id: tx_id,
-            restored_state: before_state,
+            restored_state: Some(before_state),
+        })
+    }
+
+    /// Phase 5: reverts a recorded envelope transfer — removes the canonical
+    /// record, moves the amount back to the sender and drops the id from
+    /// both envelope indexes. All-or-nothing: the record must exist, still
+    /// describe the entry's transfer, and both balance reversals must be
+    /// representable; every check completes before any mutation.
+    fn undo_transfer(
+        &mut self,
+        tx_id: String,
+        from_id: String,
+        to_id: String,
+        amount: Money,
+    ) -> Result<undo::UndoOutcome, UndoError> {
+        // ---- validation (no mutation yet) ----
+        match self.transactions.get(&tx_id) {
+            None => return Err(UndoError::UnknownTransaction(tx_id.clone())),
+            Some(transaction::Transaction::EnvelopeTransfer(record)) => {
+                if record.from_envelope_id != from_id
+                    || record.to_envelope_id != to_id
+                    || record.amount != amount
+                {
+                    return Err(UndoError::StaleUndo);
+                }
+            }
+            Some(_) => return Err(UndoError::UnsupportedEntry),
+        }
+        for env_id in [&from_id, &to_id] {
+            if !self.envelopes.contains_key(env_id) {
+                return Err(UndoError::UnknownEnvelope(env_id.clone()));
+            }
+        }
+        // Pre-compute both reversals with checked arithmetic.
+        let from_new = self
+            .envelopes
+            .get(&from_id)
+            .ok_or_else(|| UndoError::UnknownEnvelope(from_id.clone()))?
+            .actual_amount
+            .checked_add(&amount)
+            .ok_or(UndoError::Overflow)?;
+        let to_new = self
+            .envelopes
+            .get(&to_id)
+            .ok_or_else(|| UndoError::UnknownEnvelope(to_id.clone()))?
+            .actual_amount
+            .checked_sub(&amount)
+            .ok_or(UndoError::Overflow)?;
+
+        // ---- mutate ----
+        if let Some(env) = self.envelopes.get_mut(&from_id) {
+            env.actual_amount = from_new;
+            env.transaction_ids.retain(|id| id != &tx_id);
+        }
+        if let Some(env) = self.envelopes.get_mut(&to_id) {
+            env.actual_amount = to_new;
+            env.transaction_ids.retain(|id| id != &tx_id);
+        }
+        self.transactions.remove(&tx_id);
+        self.undo_stack.pop();
+        Ok(undo::UndoOutcome {
+            transaction_id: tx_id,
+            restored_state: None,
+        })
+    }
+
+    /// Phase 5: reverts a recorded balance adjustment — removes the canonical
+    /// record, subtracts the signed delta from the envelope balance and
+    /// drops the id from the envelope index. Same all-or-nothing discipline
+    /// as [`Self::undo_transfer`].
+    fn undo_adjustment(
+        &mut self,
+        tx_id: String,
+        env_id: String,
+        amount: Money,
+    ) -> Result<undo::UndoOutcome, UndoError> {
+        // ---- validation (no mutation yet) ----
+        match self.transactions.get(&tx_id) {
+            None => return Err(UndoError::UnknownTransaction(tx_id.clone())),
+            Some(transaction::Transaction::BalanceAdjustment(record)) => {
+                if record.envelope_id != env_id || record.amount != amount {
+                    return Err(UndoError::StaleUndo);
+                }
+            }
+            Some(_) => return Err(UndoError::UnsupportedEntry),
+        }
+        if !self.envelopes.contains_key(&env_id) {
+            return Err(UndoError::UnknownEnvelope(env_id.clone()));
+        }
+        // Pre-computed with checked arithmetic.
+        let new_balance = self
+            .envelopes
+            .get(&env_id)
+            .ok_or_else(|| UndoError::UnknownEnvelope(env_id.clone()))?
+            .actual_amount
+            .checked_sub(&amount)
+            .ok_or(UndoError::Overflow)?;
+
+        // ---- mutate ----
+        if let Some(env) = self.envelopes.get_mut(&env_id) {
+            env.actual_amount = new_balance;
+            env.transaction_ids.retain(|id| id != &tx_id);
+        }
+        self.transactions.remove(&tx_id);
+        self.undo_stack.pop();
+        Ok(undo::UndoOutcome {
+            transaction_id: tx_id,
+            restored_state: None,
         })
     }
 

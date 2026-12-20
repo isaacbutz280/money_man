@@ -559,7 +559,7 @@ fn undo_initial_single_assignment_restores_pending_and_envelope() {
 
     let outcome = acc.undo_last().expect("undo");
     assert_eq!(outcome.transaction_id, mid);
-    assert_eq!(outcome.restored_state, TxState::Pending);
+    assert_eq!(outcome.restored_state, Some(TxState::Pending));
 
     // Back to pending at the correct sorted (date, id) position.
     assert_eq!(acc.pending_ids(), &ids);
@@ -621,7 +621,7 @@ fn undo_ignore_returns_transaction_to_pending() {
     assert_eq!(ignore.transaction_ids, vec![id.clone()]);
 
     let outcome = acc.undo_last().expect("undo ignore");
-    assert_eq!(outcome.restored_state, TxState::Pending);
+    assert_eq!(outcome.restored_state, Some(TxState::Pending));
     let ignore = acc.get_portfolio().view_ignore();
     assert_eq!(ignore.actual_amount, Money::ZERO);
     assert!(ignore.transaction_ids.is_empty());

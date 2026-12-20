@@ -748,14 +748,29 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                     }
                 }
             }
-            // Transfer entries carry no transaction reference; their
-            // envelope references are checked below.
+            // Transfer entries: Phase 5 entries reference the canonical
+            // record they revert (checked below); pre-Phase-5 placeholder
+            // entries carry no reference and only their envelope references
+            // are checked.
             UndoEntry::Transfer {
                 from_envelope_id,
                 to_envelope_id,
                 amount,
+                transaction_id,
                 ..
             } => {
+                if let Some(tx_id) = transaction_id {
+                    if !canonical.contains_key(tx_id) {
+                        report.push(
+                            Severity::Error,
+                            "undo_unknown_transaction",
+                            format!(
+                                "undo entry references transaction id {:?}, which is not in the canonical collection",
+                                tx_id
+                            ),
+                        );
+                    }
+                }
                 if amount.is_negative() || amount.is_zero() {
                     report.push(
                         Severity::Error,
@@ -787,6 +802,43 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                             ),
                         );
                     }
+                }
+            }
+            UndoEntry::Adjustment {
+                transaction_id,
+                envelope_id,
+                amount,
+                ..
+            } => {
+                if !canonical.contains_key(transaction_id) {
+                    report.push(
+                        Severity::Error,
+                        "undo_unknown_transaction",
+                        format!(
+                            "undo entry references transaction id {:?}, which is not in the canonical collection",
+                            transaction_id
+                        ),
+                    );
+                }
+                if amount.is_zero() {
+                    report.push(
+                        Severity::Error,
+                        "zero_delta",
+                        format!(
+                            "undo adjustment entry has amount {} (must be non-zero)",
+                            amount
+                        ),
+                    );
+                }
+                if !envelopes.contains_key(envelope_id) {
+                    report.push(
+                        Severity::Error,
+                        "undo_unknown_envelope",
+                        format!(
+                            "undo entry references envelope id {:?}, which does not exist",
+                            envelope_id
+                        ),
+                    );
                 }
             }
         }
