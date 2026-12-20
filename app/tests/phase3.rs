@@ -974,7 +974,8 @@ fn envelope_actual_equals_sum_of_allocations() {
             .values()
             .filter_map(|t| match t {
                 Transaction::Bank(b) => b.allocations.get(env_id).map(|a| a.amount.minor_units()),
-                Transaction::EnvelopeTransfer(_) => None,
+                // Migrated legacy files contain no transfers or adjustments.
+                Transaction::EnvelopeTransfer(_) | Transaction::BalanceAdjustment(_) => None,
             })
             .sum();
         assert_eq!(

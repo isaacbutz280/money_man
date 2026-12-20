@@ -7,14 +7,19 @@
 //! content, and structural validation rejects keys that do not match the
 //! recomputed fingerprint.
 //!
-//! Two variants exist (tagged by `"type"`):
+//! Three variants exist (tagged by `"type"`):
 //!
 //! * `"bank"` — an imported bank transaction. Per-envelope allocation amounts
 //!   live here: `allocations[envelope_id] = { amount_minor, assigned_by,
 //!   assigned_at }`.
-//! * `"envelope_transfer"` — a balance transfer between two envelopes
-//!   (Phase 2b: type + serde + validation only; the transfer *operations* that
-//!   create these records are Phase 3).
+//! * `"envelope_transfer"` — a balance transfer between two envelopes.
+//! * `"balance_adjustment"` — a manual delta applied to one envelope's
+//!   balance (Phase 5).
+//!
+//! Runtime-generated records are keyed by generated ids, not content
+//! fingerprints: transfers use `transfer:<unix_seconds>-<n>` and adjustments
+//! `adjust:<unix_seconds>-<n>` (see [`parse_generated_id`]). Bank records
+//! keep the fingerprint keying described above.
 //!
 //! Wire format (v2), as values of the account's `transactions` map:
 //!
@@ -47,9 +52,12 @@ pub enum Transaction {
     /// An imported bank transaction with per-envelope allocations.
     #[serde(rename = "bank")]
     Bank(BankTransaction),
-    /// A balance transfer between two envelopes (Phase 3 operations).
+    /// A balance transfer between two envelopes (Phase 5 operations).
     #[serde(rename = "envelope_transfer")]
     EnvelopeTransfer(EnvelopeTransfer),
+    /// A manual balance adjustment applied to one envelope (Phase 5).
+    #[serde(rename = "balance_adjustment")]
+    BalanceAdjustment(BalanceAdjustment),
 }
 
 impl Transaction {
@@ -71,6 +79,7 @@ impl Transaction {
         match self {
             Transaction::Bank(t) => t.date,
             Transaction::EnvelopeTransfer(t) => t.date,
+            Transaction::BalanceAdjustment(t) => t.date,
         }
     }
 
@@ -79,6 +88,7 @@ impl Transaction {
         match self {
             Transaction::Bank(t) => &t.description,
             Transaction::EnvelopeTransfer(t) => &t.description,
+            Transaction::BalanceAdjustment(t) => &t.description,
         }
     }
 
@@ -87,31 +97,65 @@ impl Transaction {
         match self {
             Transaction::Bank(t) => t.amount,
             Transaction::EnvelopeTransfer(t) => t.amount,
+            Transaction::BalanceAdjustment(t) => t.amount,
         }
     }
 
     /// Mutable access to a bank transaction's allocations map. Returns
-    /// `None` for `envelope_transfer` records (which carry no allocations).
+    /// `None` for `envelope_transfer` and `balance_adjustment` records
+    /// (which carry no allocations).
     pub(crate) fn bank_allocations_mut(
         &mut self,
     ) -> Option<&mut BTreeMap<String, EnvelopeAllocation>> {
         match self {
             Transaction::Bank(t) => Some(&mut t.allocations),
-            Transaction::EnvelopeTransfer(_) => None,
+            Transaction::EnvelopeTransfer(_) | Transaction::BalanceAdjustment(_) => None,
         }
     }
 
-    /// The fingerprint id this record's map key must have (bank variant) or
-    /// the id of the transfer's backing record. For bank transactions this is
-    /// `fingerprint::transaction_id(date, description, amount)`.
+    /// The content fingerprint of this record. Bank records are keyed by this
+    /// value in the canonical collection. Runtime-generated transfer and
+    /// adjustment records are keyed by generated ids
+    /// (`transfer:<unix>-<n>` / `adjust:<unix>-<n>`, see
+    /// [`parse_generated_id`]), so for those variants the fingerprint is
+    /// informational only.
     pub fn fingerprint_id(&self) -> String {
         match self {
             Transaction::Bank(t) => fingerprint::transaction_id(t.date, &t.description, t.amount),
             Transaction::EnvelopeTransfer(t) => {
                 fingerprint::transaction_id(t.date, &t.description, t.amount)
             }
+            Transaction::BalanceAdjustment(t) => {
+                fingerprint::transaction_id(t.date, &t.description, t.amount)
+            }
         }
     }
+
+    /// The map-key prefix runtime-generated records of this variant use
+    /// (`"transfer"` / `"adjust"`). `None` for bank records, which are keyed
+    /// by content fingerprint.
+    pub fn generated_id_prefix(&self) -> Option<&'static str> {
+        match self {
+            Transaction::Bank(_) => None,
+            Transaction::EnvelopeTransfer(_) => Some("transfer"),
+            Transaction::BalanceAdjustment(_) => Some("adjust"),
+        }
+    }
+}
+
+/// Parses a runtime-generated record id of the form `<prefix>:<unix>-<n>`
+/// (transfers: `transfer:...`, adjustments: `adjust:...`). Returns
+/// `(unix_seconds, n)` or `None` when `id` does not match the scheme (bank
+/// fingerprints and malformed ids do not match). `n` must be at least 1.
+pub fn parse_generated_id(prefix: &str, id: &str) -> Option<(i64, i64)> {
+    let rest = id.strip_prefix(prefix)?.strip_prefix(':')?;
+    let (unix_s, n_s) = rest.rsplit_once('-')?;
+    let unix: i64 = unix_s.parse().ok()?;
+    let n: i64 = n_s.parse().ok()?;
+    if unix < 0 || n < 1 {
+        return None;
+    }
+    Some((unix, n))
 }
 
 /// An imported bank transaction.
@@ -149,8 +193,10 @@ pub struct EnvelopeAllocation {
 
 /// A balance transfer between two envelopes.
 ///
-/// Phase 2b scope: type + serde + validation only. `performed_by` references
-/// an account user id; structural validation rejects unknown user ids.
+/// `performed_by` references an account user id (or is `null` for anonymous
+/// transfers); structural validation rejects unknown user ids. Transfer
+/// records are keyed by generated ids (`transfer:<unix>-<n>`), not content
+/// fingerprints; see [`parse_generated_id`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EnvelopeTransfer {
     pub date: NaiveDate,
@@ -162,9 +208,38 @@ pub struct EnvelopeTransfer {
     pub from_envelope_id: String,
     /// Envelope id the balance moves to.
     pub to_envelope_id: String,
-    /// User id of whoever performed the transfer.
-    pub performed_by: String,
+    /// User id of whoever performed the transfer, or `null` when unknown
+    /// (Phase 5 allows anonymous transfers). Pre-Phase-5 files carry a plain
+    /// string here, which deserializes as `Some`.
+    #[serde(default)]
+    pub performed_by: Option<String>,
     /// ISO-8601 timestamp of the transfer.
+    pub performed_at: String,
+    /// Free-form user note. `null` when absent.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A manual balance adjustment applied to a single envelope (Phase 5).
+///
+/// The record stores the signed delta that was applied to the envelope's
+/// actual balance (`amount_minor`, never zero). Like transfers, adjustment
+/// records are keyed by generated ids (`adjust:<unix>-<n>`), not content
+/// fingerprints, and are referenced from exactly one envelope's index.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BalanceAdjustment {
+    pub date: NaiveDate,
+    pub description: String,
+    /// Signed delta applied to the envelope's balance, in minor units.
+    /// Serialized as `amount_minor`; never zero.
+    #[serde(rename = "amount_minor")]
+    pub amount: Money,
+    /// Envelope whose balance was adjusted.
+    pub envelope_id: String,
+    /// User id of whoever performed the adjustment, or `null` when unknown.
+    #[serde(default)]
+    pub performed_by: Option<String>,
+    /// ISO-8601 timestamp of the adjustment.
     pub performed_at: String,
     /// Free-form user note. `null` when absent.
     #[serde(default)]
@@ -188,6 +263,12 @@ impl PartialEq for Transaction {
                     && a.from_envelope_id == b.from_envelope_id
                     && a.to_envelope_id == b.to_envelope_id
             }
+            (Transaction::BalanceAdjustment(a), Transaction::BalanceAdjustment(b)) => {
+                a.date == b.date
+                    && a.description == b.description
+                    && a.amount == b.amount
+                    && a.envelope_id == b.envelope_id
+            }
             _ => false,
         }
     }
@@ -203,6 +284,9 @@ impl Hash for Transaction {
         if let Transaction::EnvelopeTransfer(t) = self {
             t.from_envelope_id.hash(state);
             t.to_envelope_id.hash(state);
+        }
+        if let Transaction::BalanceAdjustment(t) = self {
+            t.envelope_id.hash(state);
         }
     }
 }
@@ -220,6 +304,7 @@ impl Ord for Transaction {
         let rank = |t: &Transaction| match t {
             Transaction::Bank(_) => 0u8,
             Transaction::EnvelopeTransfer(_) => 1,
+            Transaction::BalanceAdjustment(_) => 2,
         };
         rank(self)
             .cmp(&rank(other))
@@ -230,6 +315,9 @@ impl Ord for Transaction {
                 (Transaction::EnvelopeTransfer(a), Transaction::EnvelopeTransfer(b)) => {
                     (&a.from_envelope_id, &a.to_envelope_id)
                         .cmp(&(&b.from_envelope_id, &b.to_envelope_id))
+                }
+                (Transaction::BalanceAdjustment(a), Transaction::BalanceAdjustment(b)) => {
+                    a.envelope_id.cmp(&b.envelope_id)
                 }
                 _ => Ordering::Equal,
             })

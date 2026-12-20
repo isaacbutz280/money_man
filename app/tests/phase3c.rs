@@ -230,6 +230,9 @@ fn archive_mode_archives_every_transaction_with_zero_allocations() {
             Transaction::EnvelopeTransfer(_) => {
                 panic!("unexpected envelope transfer in archive migration")
             }
+            Transaction::BalanceAdjustment(_) => {
+                panic!("unexpected balance adjustment in archive migration")
+            }
         }
         assert!(port.contains_transaction(id), "transaction {id} is not known");
     }

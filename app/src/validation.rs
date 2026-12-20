@@ -249,18 +249,48 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                 format!("canonical transaction {:?} has an empty id", t),
             );
         }
-        // The map key must equal the recomputed fingerprint for bank records
-        // (transfers are keyed the same way; both derive from content).
-        let expected = t.fingerprint_id();
-        if *id != expected {
-            report.push(
-                Severity::Error,
-                "fingerprint_mismatch",
-                format!(
-                    "transaction {:?} is stored under key {:?} but its fingerprint is {:?}",
-                    t, id, expected
-                ),
-            );
+        // Map keys: bank records are keyed by their content fingerprint;
+        // runtime-generated transfers/adjustments are keyed by generated
+        // ids (`transfer:<unix>-<n>` / `adjust:<unix>-<n>`, see
+        // `transaction::parse_generated_id`).
+        match t {
+            transaction::Transaction::Bank(_) => {
+                let expected = t.fingerprint_id();
+                if *id != expected {
+                    report.push(
+                        Severity::Error,
+                        "fingerprint_mismatch",
+                        format!(
+                            "transaction {:?} is stored under key {:?} but its fingerprint is {:?}",
+                            t, id, expected
+                        ),
+                    );
+                }
+            }
+            transaction::Transaction::EnvelopeTransfer(_) => {
+                if transaction::parse_generated_id("transfer", id).is_none() {
+                    report.push(
+                        Severity::Error,
+                        "transaction_id_malformed",
+                        format!(
+                            "transfer {:?} is stored under key {:?}, which is not a well-formed transfer id (expected transfer:<unix>-<n>)",
+                            t, id
+                        ),
+                    );
+                }
+            }
+            transaction::Transaction::BalanceAdjustment(_) => {
+                if transaction::parse_generated_id("adjust", id).is_none() {
+                    report.push(
+                        Severity::Error,
+                        "transaction_id_malformed",
+                        format!(
+                            "adjustment {:?} is stored under key {:?}, which is not a well-formed adjustment id (expected adjust:<unix>-<n>)",
+                            t, id
+                        ),
+                    );
+                }
+            }
         }
         if t.amount().unsigned_abs() > SANE_MINOR_UNIT_BOUND as u64 {
             report.push(
@@ -302,13 +332,107 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                 }
             }
             transaction::Transaction::EnvelopeTransfer(x) => {
-                if !users.contains_key(&x.performed_by) {
+                if let Some(by) = &x.performed_by {
+                    if !users.contains_key(by) {
+                        report.push(
+                            Severity::Error,
+                            "unknown_user",
+                            format!(
+                                "transfer {:?} was performed by unknown user {:?}",
+                                t, x.performed_by
+                            ),
+                        );
+                    }
+                }
+                if x.amount.is_negative() || x.amount.is_zero() {
                     report.push(
                         Severity::Error,
-                        "unknown_user",
+                        "nonpositive_transfer_amount",
                         format!(
-                            "transfer {:?} was performed by unknown user {:?}",
-                            t, x.performed_by
+                            "transfer {:?} has amount {} (must be positive)",
+                            t, x.amount
+                        ),
+                    );
+                }
+                if x.from_envelope_id == x.to_envelope_id {
+                    report.push(
+                        Severity::Error,
+                        "same_envelope",
+                        format!(
+                            "transfer {:?} moves money from envelope {:?} to itself",
+                            t, x.from_envelope_id
+                        ),
+                    );
+                }
+                for env_id in [&x.from_envelope_id, &x.to_envelope_id] {
+                    if !envelopes.contains_key(env_id) {
+                        report.push(
+                            Severity::Error,
+                            "unknown_envelope",
+                            format!(
+                                "transfer {:?} references envelope id {:?}, which does not exist",
+                                t, env_id
+                            ),
+                        );
+                    } else if !envelopes[env_id]
+                        .transaction_ids
+                        .iter()
+                        .any(|tid| tid == id)
+                    {
+                        report.push(
+                            Severity::Error,
+                            "missing_index_reference",
+                            format!(
+                                "transfer {:?} is not referenced by envelope {:?}'s transaction index",
+                                t, env_id
+                            ),
+                        );
+                    }
+                }
+            }
+            transaction::Transaction::BalanceAdjustment(x) => {
+                if let Some(by) = &x.performed_by {
+                    if !users.contains_key(by) {
+                        report.push(
+                            Severity::Error,
+                            "unknown_user",
+                            format!(
+                                "adjustment {:?} was performed by unknown user {:?}",
+                                t, x.performed_by
+                            ),
+                        );
+                    }
+                }
+                if x.amount.is_zero() {
+                    report.push(
+                        Severity::Error,
+                        "zero_delta",
+                        format!(
+                            "adjustment {:?} has delta {} (must be non-zero)",
+                            t, x.amount
+                        ),
+                    );
+                }
+                if !envelopes.contains_key(&x.envelope_id) {
+                    report.push(
+                        Severity::Error,
+                        "unknown_envelope",
+                        format!(
+                            "adjustment {:?} references envelope id {:?}, which does not exist",
+                            t, x.envelope_id
+                        ),
+                    );
+                } else if !envelopes[&x.envelope_id]
+                    .transaction_ids
+                    .iter()
+                    .any(|tid| tid == id)
+                {
+                    report.push(
+                        Severity::Error,
+                        "missing_index_reference",
+                        format!(
+                            "adjustment {:?} is not referenced by envelope {:?}'s transaction index",
+                            t, x.envelope_id
                         ),
                     );
                 }
@@ -392,7 +516,33 @@ pub fn validate_account(account: &Account) -> ValidationReport {
                         );
                     }
                 }
-                Some(_) => {} // transfers are not indexed by envelopes
+                Some(transaction::Transaction::EnvelopeTransfer(x)) => {
+                    // A transfer indexed here must involve this envelope
+                    // (as sender or receiver); the endpoints' own indexes
+                    // are cross-checked in the transaction-side loop.
+                    if x.from_envelope_id != *env_id && x.to_envelope_id != *env_id {
+                        report.push(
+                            Severity::Error,
+                            "index_reference_mismatch",
+                            format!(
+                                "envelope {:?} references transfer {:?}, which does not involve this envelope",
+                                v.name, id
+                            ),
+                        );
+                    }
+                }
+                Some(transaction::Transaction::BalanceAdjustment(x)) => {
+                    if x.envelope_id != *env_id {
+                        report.push(
+                            Severity::Error,
+                            "index_reference_mismatch",
+                            format!(
+                                "envelope {:?} references adjustment {:?}, which does not target this envelope",
+                                v.name, id
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
@@ -600,7 +750,32 @@ pub fn validate_account(account: &Account) -> ValidationReport {
             }
             // Transfer entries carry no transaction reference; their
             // envelope references are checked below.
-            UndoEntry::Transfer { from_envelope_id, to_envelope_id, .. } => {
+            UndoEntry::Transfer {
+                from_envelope_id,
+                to_envelope_id,
+                amount,
+                ..
+            } => {
+                if amount.is_negative() || amount.is_zero() {
+                    report.push(
+                        Severity::Error,
+                        "nonpositive_transfer_amount",
+                        format!(
+                            "undo transfer entry has amount {} (must be positive)",
+                            amount
+                        ),
+                    );
+                }
+                if from_envelope_id == to_envelope_id {
+                    report.push(
+                        Severity::Error,
+                        "same_envelope",
+                        format!(
+                            "undo transfer entry moves money from envelope {:?} to itself",
+                            from_envelope_id
+                        ),
+                    );
+                }
                 for env_id in [from_envelope_id, to_envelope_id] {
                     if !envelopes.contains_key(env_id) {
                         report.push(
@@ -648,11 +823,12 @@ impl fmt::Display for BalanceDiagnostic {
 /// Recomputes every envelope's actual balance from the allocations stored on
 /// the canonical transactions and compares against the persisted value.
 ///
-/// The expected balance is `opening_balance_minor + sum of allocations` (the
-/// opening balance is the legacy carry-over; zero for runtime envelopes and
-/// the "preserve" migration, so their behaviour is unchanged). A transfer term
-/// would be added here once transfers exist; none is implemented yet, so
-/// `EnvelopeTransfer` contributes nothing.
+/// The expected balance is `opening_balance_minor + sum of allocations +
+/// transfer terms + adjustment deltas`: a transfer adds its amount to the
+/// receiving envelope and subtracts it from the sending one; an adjustment
+/// adds its signed delta. The opening balance is the legacy carry-over; zero
+/// for runtime envelopes and the "preserve" migration, so their behaviour is
+/// unchanged.
 ///
 /// Diagnostic only (migration verification / debugging). Mismatches are
 /// expected for accounts with transfers or user-adjusted balances and for
@@ -668,9 +844,22 @@ pub fn validate_balances(account: &Account) -> Vec<BalanceDiagnostic> {
                 .values()
                 .filter_map(|t| match t {
                     transaction::Transaction::Bank(b) => b.allocations.get(id).map(|a| a.amount),
-                    // Transfers are not implemented (Phase 3c); a transfer
-                    // term would be added here when they are.
-                    transaction::Transaction::EnvelopeTransfer(_) => None,
+                    transaction::Transaction::EnvelopeTransfer(x) => {
+                        if x.to_envelope_id == *id {
+                            Some(x.amount)
+                        } else if x.from_envelope_id == *id {
+                            x.amount.checked_neg()
+                        } else {
+                            None
+                        }
+                    }
+                    transaction::Transaction::BalanceAdjustment(x) => {
+                        if x.envelope_id == *id {
+                            Some(x.amount)
+                        } else {
+                            None
+                        }
+                    }
                 })
                 .fold(Money::ZERO, |acc, a| acc + a);
             let recomputed = v.opening_balance_minor + allocated;

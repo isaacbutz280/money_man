@@ -76,6 +76,7 @@ fn current_note(tx: &transaction::Transaction) -> Option<String> {
     match tx {
         transaction::Transaction::Bank(b) => b.note.clone(),
         transaction::Transaction::EnvelopeTransfer(t) => t.note.clone(),
+        transaction::Transaction::BalanceAdjustment(t) => t.note.clone(),
     }
 }
 
@@ -361,6 +362,9 @@ impl Portfolio {
                     transaction::Transaction::EnvelopeTransfer(transfer) => {
                         transfer.note = Some(note)
                     }
+                    transaction::Transaction::BalanceAdjustment(adjustment) => {
+                        adjustment.note = Some(note)
+                    }
                 }
             }
         }
@@ -604,6 +608,7 @@ impl Portfolio {
                 match tx {
                     transaction::Transaction::Bank(b) => b.note = before_note,
                     transaction::Transaction::EnvelopeTransfer(t) => t.note = before_note,
+                    transaction::Transaction::BalanceAdjustment(t) => t.note = before_note,
                 }
             }
         }
@@ -782,6 +787,7 @@ impl Portfolio {
                 NoteChange::Set(note) => match tx {
                     transaction::Transaction::Bank(b) => b.note = note,
                     transaction::Transaction::EnvelopeTransfer(t) => t.note = note,
+                    transaction::Transaction::BalanceAdjustment(t) => t.note = note,
                 },
             }
         }
@@ -845,6 +851,10 @@ impl Portfolio {
             }
             Some(transaction::Transaction::EnvelopeTransfer(transfer)) => {
                 transfer.note = note;
+                Ok(())
+            }
+            Some(transaction::Transaction::BalanceAdjustment(adjustment)) => {
+                adjustment.note = note;
                 Ok(())
             }
         }
