@@ -4,6 +4,9 @@ use eframe::egui;
 
 // submod definitions
 mod assign;
+// Pure assign model (Phase 6a step 3); wired into the Assign screen in step 4.
+#[allow(dead_code)]
+mod assign_model;
 mod home;
 mod vope_mgr;
 
