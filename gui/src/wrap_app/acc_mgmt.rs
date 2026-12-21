@@ -30,7 +30,11 @@ impl Content for AccMgmt {
         &mut self,
         ctx: &eframe::egui::Context,
         frame: &mut eframe::Frame,
+        session: &mut super::Session,
     ) -> Option<Box<dyn Content>> {
+        // Bottom status bar (Phase 6a): save/import outcomes land here.
+        session.status.draw(ctx);
+
         // Left side AccDisp menu
         self.sidepanel_left(ctx, frame);
 
