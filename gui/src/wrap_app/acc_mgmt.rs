@@ -17,6 +17,7 @@ trait AccDisp {
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
         acc: &mut Box<app::Account>,
+        session: &mut super::Session,
     );
 
     fn disp_name(&self) -> String;
@@ -45,7 +46,7 @@ impl Content for AccMgmt {
         self.sidepanel_right(ctx, frame);
 
         // Main AccDisp to show
-        self.disp[self.indx].update(ctx, frame, &mut self.acc);
+        self.disp[self.indx].update(ctx, frame, &mut self.acc, session);
 
         // For now, we will never leave this screen
         None

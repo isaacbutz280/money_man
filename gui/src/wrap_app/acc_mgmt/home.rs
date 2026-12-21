@@ -1,3 +1,4 @@
+use crate::wrap_app::Session;
 use eframe::egui;
 use crate::features::{piechart, welcome_msg};
 
@@ -9,7 +10,13 @@ impl super::AccDisp for Home {
         "Home".to_string()
     }
     
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame, acc: &mut Box<app::Account>) {
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        _frame: &mut eframe::Frame,
+        acc: &mut Box<app::Account>,
+        _session: &mut Session,
+    ) {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.columns(2, |columns| {

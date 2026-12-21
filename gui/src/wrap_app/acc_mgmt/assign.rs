@@ -1,14 +1,44 @@
-use std::collections;
+//! Assignment screen (Phase 6a step 4).
+//!
+//! Imports a bank CSV into the account's pending queue, then walks the queue
+//! one transaction at a time: select envelopes (even / weighted / exact
+//! amounts), optionally attach a note and a user, and commit through
+//! [`app::Account::assign_transaction_v2`]. All business logic and money math
+//! live in `app`; this file is rendering and input handling around the pure
+//! [`AssignModel`].
 
-use app::{portfolio, transaction};
-use eframe::{egui, epaint};
+use std::collections::HashMap;
+
+use chrono::Utc;
+use eframe::egui;
 use native_dialog::FileDialog;
 
+use app::assign::AssignSpec;
+use app::envelope::slugify_name;
+use app::money::Money;
+
+use super::assign_model::{AssignMode, AssignModel};
+use crate::wrap_app::Session;
+
+/// ComboBox sentinel for the "Add user…" entry (never a valid user index).
+const ADD_USER: usize = usize::MAX;
+
 pub struct Assign {
-    cator: Vec<transaction::Transaction>,
-    act_t: Option<transaction::Transaction>,
-    vope_list: collections::HashMap<String, (bool, f32)>, // I want all vopes, and if they are on or not
-    even_weight: bool,
+    /// Pure UI state: selection, mode, weights, amounts, note, user.
+    model: AssignModel,
+    /// Index into the account's user list (sorted by id); `ADD_USER` when the
+    /// "Add user…" entry is chosen.
+    user_idx: usize,
+    /// Whether `prefs.last_user` has already been applied to `user_idx`.
+    user_initialized: bool,
+    /// Whether the add-user form is open.
+    show_add_user: bool,
+    /// Add-user form buffers.
+    new_username: String,
+    new_display_name: String,
+    /// Per-envelope text buffers for Amounts mode (kept outside the pure
+    /// model so the model only ever stores parsed `Money`).
+    amount_texts: HashMap<String, String>,
 }
 
 impl Default for Assign {
@@ -20,10 +50,68 @@ impl Default for Assign {
 impl Assign {
     fn new() -> Self {
         Self {
-            cator: Vec::new(),
-            act_t: None,
-            vope_list: collections::HashMap::default(),
-            even_weight: false,
+            model: AssignModel::default(),
+            user_idx: ADD_USER,
+            user_initialized: false,
+            show_add_user: false,
+            new_username: String::new(),
+            new_display_name: String::new(),
+            amount_texts: HashMap::new(),
+        }
+    }
+
+    /// Parse every selected Amounts-mode text buffer into the model.
+    /// Returns readable errors (empty means the amounts are safe to assign).
+    fn sync_amount_inputs(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.model.mode != AssignMode::Amounts {
+            return errors;
+        }
+        for row in self.model.envelopes.iter_mut() {
+            if !row.selected {
+                continue;
+            }
+            let text = self.amount_texts.get(&row.id).cloned().unwrap_or_default();
+            match Money::parse(&text) {
+                Ok(amount) => row.amount = amount,
+                Err(e) => errors.push(format!("{}: {e}", row.name)),
+            }
+        }
+        errors
+    }
+
+    fn import_csv(&mut self, acc: &mut Box<app::Account>, session: &mut Session) {
+        let path = match FileDialog::new()
+            .add_filter("CSV file", &["csv"])
+            .add_filter("All files", &["*"])
+            .show_open_single_file()
+        {
+            Ok(Some(path)) => path,
+            Ok(None) => return, // user cancelled
+            Err(e) => {
+                session
+                    .status
+                    .set_error(format!("Could not open the file picker: {e}"));
+                return;
+            }
+        };
+
+        match acc.import_csv(&path) {
+            Ok(report) => {
+                for row_error in &report.row_errors {
+                    log::warn!("CSV row skipped: {row_error}");
+                }
+                session.status.set_info(format!(
+                    "CSV import: {} new, {} already known, {} duplicates, {} row errors",
+                    report.imported,
+                    report.already_known,
+                    report.duplicate_in_file,
+                    report.row_errors.len()
+                ));
+                // Persist through the save guard (backup first, retry state).
+                session.save_account(acc);
+            }
+            Err(e) => session.status.set_error(format!("Import failed: {e}")),
         }
     }
 
@@ -31,94 +119,19 @@ impl Assign {
         &mut self,
         ctx: &egui::Context,
         _frame: &mut eframe::Frame,
-        _acc: &mut app::Account,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+        pending_count: usize,
     ) {
         egui::TopBottomPanel::top("assign").show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.heading("Assign");
-            });
-        });
-    }
-
-    fn update_bottom_panel(
-        &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
-        acc: &mut app::Account,
-    ) {
-        egui::TopBottomPanel::bottom("disp").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("Ignore")).clicked() {
-                    // Deselect all
-                    for (b, _f) in self.vope_list.values_mut() {
-                        *b = false;
-                    }
-                    // Then we set ignore to true using canonical name
-                    self.vope_list
-                        .insert(portfolio::IGNORE_BUCKET_NAME.to_string(), (true, 0.0));
+                ui.heading("Assign");
+                ui.separator();
+                if ui.button("Import CSV…").clicked() {
+                    self.import_csv(acc, session);
                 }
                 ui.separator();
-
-                ui.checkbox(&mut self.even_weight, "Divide evenly");
-
-                ui.separator();
-
-                let l = self
-                    .vope_list
-                    .iter()
-                    .filter_map(|(k, v)| if v.0 { Some(k.as_str()) } else { None })
-                    .collect::<Vec<&str>>()
-                    .join(": ");
-
-                let substring: String = l.chars().take(50).collect();
-
-                ui.add_sized(
-                    epaint::Vec2::new(
-                        ui.available_size_before_wrap().x * 0.5,
-                        ui.available_size_before_wrap().y,
-                    ),
-                    egui::Label::new(substring),
-                );
-                ui.separator();
-
-                if ui.add(egui::Button::new("->")).clicked() {
-                    // If we have a transaction to process...
-                    if let Some(transaction) = &self.act_t {
-                        // Get all the selected vopes
-                        let t: Vec<(&str, f32)> = self
-                            .vope_list
-                            .iter()
-                            .filter_map(|(k, v)| {
-                                if v.0 == true {
-                                    if self.even_weight {
-                                        Some((k.as_str(), 1.0))
-                                    } else {
-                                        Some((k.as_str(), v.1))
-                                    }
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-
-                        // Send for processing
-                        match acc.get_portfolio_mut().assign_transaction(
-                            &t,
-                            transaction,
-                            self.even_weight,
-                        ) {
-                            Ok(_) => {
-                                // and get the next one
-                                self.act_t = self.cator.pop();
-                                // Save to the account's stored path
-                                if let Err(e) = acc.save() {
-                                    log::error!("Failed to save account: {}", e);
-                                }
-                            }
-                            Err(e) => println!("AHHHHHHHHHH: {}", e),
-                        }
-                    }
-                }
+                ui.label(format!("{pending_count} pending"));
             });
         });
     }
@@ -127,82 +140,344 @@ impl Assign {
         &mut self,
         ctx: &egui::Context,
         _frame: &mut eframe::Frame,
-        acc: &mut app::Account,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+        tx_on_deck: Option<&(String, String, Money)>,
+        parse_errors: &[String],
     ) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Start").clicked() && self.act_t.is_none() {
-                    let path = FileDialog::new()
-                        .set_location("~/Desktop")
-                        .add_filter("CSV File", &["csv"])
-                        .show_open_single_file()
-                        .unwrap();
-
-                    let path = match path {
-                        Some(path) => path,
-                        None => return,
-                    };
-
-                    match transaction::parse_transactions(&path) {
-                        Ok(mut l) => {
-                            acc.get_portfolio().clean_transaction_list(&mut l);
-                            self.cator.append(&mut l);
-                            self.act_t = self.cator.pop();
-                        }
-                        Err(_) => todo!(),
-                    }
-                }
-                ui.separator();
-
-                ui.add(egui::Label::new("Which Vope?:"));
-                ui.separator();
-
-                ui.label(match &self.act_t {
-                    Some(t) => t.date().to_string(),
-                    None => "".to_string(),
+            let Some((date, desc, amount)) = tx_on_deck else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label("No pending transactions.");
+                    ui.label("Use “Import CSV…” to add transactions to the queue.");
                 });
-                ui.separator();
+                return;
+            };
 
-                ui.label(match &self.act_t {
-                    Some(t) => t.description().to_string(),
-                    None => "".to_string(),
+            // ---- transaction card ----
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(date);
+                    ui.separator();
+                    ui.strong(desc);
+                    ui.separator();
+                    ui.strong(amount.to_string());
                 });
-                ui.separator();
-
-                ui.label(match &self.act_t {
-                    Some(t) => t.amount().to_string(),
-                    None => "".to_string(),
-                });
-                ui.separator();
             });
+
+            // ---- note + user ----
+            ui.horizontal(|ui| {
+                ui.label("Note:");
+                ui.text_edit_singleline(&mut self.model.note)
+                    .on_hover_text("Optional note stored with the assignment");
+            });
+            ui.horizontal(|ui| {
+                ui.label("User:");
+                self.user_combo(ui, acc);
+            });
+            if self.show_add_user {
+                self.add_user_form(ui, acc, session);
+            }
 
             ui.separator();
 
-            let len = acc.get_portfolio().view_vopes().len();
+            // ---- mode radios ----
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.model.mode, AssignMode::Even, "Even");
+                ui.radio_value(&mut self.model.mode, AssignMode::Weighted, "Weighted");
+                ui.radio_value(&mut self.model.mode, AssignMode::Amounts, "Amounts");
+            });
 
-            let min_width = ui.available_width() / (len as f32).sqrt().ceil();
-
+            // ---- envelope grid ----
             ui.horizontal_wrapped(|ui| {
-                for v in acc.get_portfolio().view_vopes().values() {
-                    let (b, _) = self.vope_list.get_mut(&v.name).unwrap();
-                    let color = if *b {
+                for row in self.model.envelopes.iter_mut() {
+                    let mut label = row.name.clone();
+                    if row.selected && self.model.mode == AssignMode::Weighted {
+                        label.push_str(&format!(" (w:{})", row.weight));
+                    }
+                    let fill = if row.selected {
                         egui::Color32::DARK_GREEN
                     } else {
                         egui::Color32::LIGHT_GRAY
                     };
-
                     if ui
                         .add(
-                            egui::Button::new(v.name.as_str())
-                                .min_size(epaint::Vec2::new(min_width - 10.0, min_width / 2.0))
-                                .fill(color),
+                            egui::Button::new(label)
+                                .fill(fill)
+                                .min_size(egui::Vec2::new(130.0, 28.0)),
                         )
                         .clicked()
                     {
-                        *b = !*b;
-                        // Turn off ignore any time we click
-                        self.vope_list
-                            .insert(portfolio::IGNORE_BUCKET_NAME.to_string(), (false, 0.0));
+                        // Flip directly: `self.model.toggle` would conflict
+                        // with the active mutable borrow of the grid.
+                        row.selected = !row.selected;
+                    }
+                    // Per-row inputs for the selected row.
+                    if row.selected {
+                        match self.model.mode {
+                            AssignMode::Weighted => {
+                                ui.add(
+                                    egui::DragValue::new(&mut row.weight)
+                                        .speed(1.0)
+                                        .range(0..=1_000_000),
+                                );
+                            }
+                            AssignMode::Amounts => {
+                                let text =
+                                    self.amount_texts.entry(row.id.clone()).or_default();
+                                ui.text_edit_singleline(text);
+                            }
+                            AssignMode::Even => {}
+                        }
+                    }
+                }
+            });
+
+            ui.separator();
+
+            // ---- live preview / remaining ----
+            for error in parse_errors {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+            match self.model.preview(*amount) {
+                Ok(shares) => {
+                    let parts: Vec<String> = shares
+                        .iter()
+                        .map(|(id, share)| {
+                            let name = self
+                                .model
+                                .envelopes
+                                .iter()
+                                .find(|e| &e.id == id)
+                                .map_or(id.as_str(), |e| e.name.as_str());
+                            format!("{name} {share}")
+                        })
+                        .collect();
+                    ui.label(format!("Preview: {}", parts.join("   +   ")));
+                }
+                Err(e) => {
+                    ui.colored_label(egui::Color32::LIGHT_RED, &e);
+                }
+            }
+            if self.model.mode == AssignMode::Amounts {
+                if let Some(remaining) = self.model.remaining(*amount) {
+                    ui.label(format!("Remaining: {remaining}"));
+                }
+            }
+        });
+    }
+
+    fn update_bottom_panel(
+        &mut self,
+        ctx: &egui::Context,
+        _frame: &mut eframe::Frame,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+        tx_on_deck: Option<&(String, String, Money)>,
+        parse_errors: &[String],
+    ) {
+        egui::TopBottomPanel::bottom("disp").show(ctx, |ui| {
+            let Some((_, _, amount)) = tx_on_deck else {
+                ui.label("Nothing to assign.");
+                return;
+            };
+            let Some(tx_id) = acc.pending_ids().first().cloned() else {
+                ui.label("Nothing to assign.");
+                return;
+            };
+
+            ui.horizontal(|ui| {
+                // (user id, username) of the selected user, if any.
+                let user_attr: Option<(String, String)> =
+                    if self.user_idx == ADD_USER {
+                        None
+                    } else {
+                        acc.get_users()
+                            .iter()
+                            .nth(self.user_idx)
+                            .map(|(id, u)| (id.clone(), u.username.clone()))
+                    };
+                self.model.user = user_attr.as_ref().map(|(_, username)| username.clone());
+                let note = {
+                    let trimmed = self.model.note.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(self.model.note.clone())
+                    }
+                };
+                let user_param = || user_attr.as_ref().map(|(_, username)| username.as_str());
+
+                let assign_enabled = parse_errors.is_empty() && self.model.preview(*amount).is_ok();
+                if ui
+                    .add_enabled(assign_enabled, egui::Button::new("Assign"))
+                    .on_hover_text(if assign_enabled {
+                        "Assign the transaction to the selected envelopes"
+                    } else {
+                        "Select at least one envelope and fix invalid amounts"
+                    })
+                    .clicked()
+                {
+                    let spec = self.model.build_spec();
+                    match acc.assign_transaction_v2(
+                        &tx_id,
+                        spec,
+                        user_param(),
+                        note.clone(),
+                        Utc::now(),
+                    ) {
+                        Ok(_) => {
+                            session.status.set_info(format!(
+                                "Assigned {amount}; {} pending left",
+                                acc.pending_ids().len()
+                            ));
+                            self.remember_user(session, user_attr.as_ref().map(|(id, _)| id.as_str()));
+                            self.model.reset_for_next_transaction();
+                            session.save_account(acc);
+                        }
+                        Err(e) => session.status.set_error(format!("Assign failed: {e}")),
+                    }
+                }
+
+                ui.separator();
+
+                if ui.button("Ignore").clicked() {
+                    match acc.assign_transaction_v2(
+                        &tx_id,
+                        AssignSpec::Ignore,
+                        user_param(),
+                        note.clone(),
+                        Utc::now(),
+                    ) {
+                        Ok(_) => {
+                            session.status.set_info(format!(
+                                "Ignored {amount}; {} pending left",
+                                acc.pending_ids().len()
+                            ));
+                            self.remember_user(session, user_attr.as_ref().map(|(id, _)| id.as_str()));
+                            self.model.reset_for_next_transaction();
+                            session.save_account(acc);
+                        }
+                        Err(e) => session.status.set_error(format!("Ignore failed: {e}")),
+                    }
+                }
+
+                ui.separator();
+
+                if ui.button("Clear selection").clicked() {
+                    self.model.clear_selection();
+                }
+            });
+        });
+    }
+
+    /// Remember the attributed user (by id) for the next launch.
+    fn remember_user(&mut self, session: &mut Session, user_id: Option<&str>) {
+        if let Some(id) = user_id {
+            session.prefs.last_user = Some(id.to_string());
+            session.remember_prefs();
+        }
+    }
+
+    fn user_combo(&mut self, ui: &mut egui::Ui, acc: &app::Account) {
+        let users = acc.get_users();
+        let selected_text = if self.user_idx == ADD_USER {
+            if self.show_add_user {
+                "Add user…".to_string()
+            } else {
+                "(no user)".to_string()
+            }
+        } else {
+            users
+                .values()
+                .nth(self.user_idx)
+                .map(|u| {
+                    if u.display_name.is_empty() {
+                        u.username.clone()
+                    } else {
+                        u.display_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Add user…".to_string())
+        };
+
+        let mut new_idx: Option<usize> = None;
+        let _ = egui::ComboBox::from_id_source("assign_user")
+            .selected_text(selected_text)
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                for (i, user) in users.values().enumerate() {
+                    let label = if user.display_name.is_empty() {
+                        user.username.as_str()
+                    } else {
+                        user.display_name.as_str()
+                    };
+                    ui.selectable_value(&mut new_idx, Some(i), label);
+                }
+                if !users.is_empty() {
+                    ui.separator();
+                }
+                ui.selectable_value(&mut new_idx, Some(ADD_USER), "Add user…");
+            });
+        if let Some(idx) = new_idx {
+            self.user_idx = idx;
+            self.show_add_user = idx == ADD_USER;
+        }
+    }
+
+    fn add_user_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Username:");
+                ui.text_edit_singleline(&mut self.new_username);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Display name:");
+                ui.text_edit_singleline(&mut self.new_display_name);
+            });
+            ui.horizontal(|ui| {
+                let can_add = !self.new_username.trim().is_empty();
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Add user"))
+                    .on_hover_text(if can_add {
+                        "Add this user to the account"
+                    } else {
+                        "Enter a username first"
+                    })
+                    .clicked()
+                {
+                    let username = self.new_username.trim().to_string();
+                    let id = slugify_name(&username);
+                    let display = self.new_display_name.trim();
+                    let display_name = if display.is_empty() {
+                        username.clone()
+                    } else {
+                        display.to_string()
+                    };
+                    match acc.add_user(&id, &username, &display_name) {
+                        Ok(()) => {
+                            // Select the freshly added user (ids are sorted).
+                            if let Some(pos) = acc.get_users().keys().position(|k| *k == id) {
+                                self.user_idx = pos;
+                            }
+                            self.show_add_user = false;
+                            self.new_username.clear();
+                            self.new_display_name.clear();
+                            session
+                                .status
+                                .set_info(format!("Added user {username}"));
+                        }
+                        Err(e) => {
+                            session
+                                .status
+                                .set_error(format!("Could not add user: {e}"));
+                        }
                     }
                 }
             });
@@ -220,17 +495,128 @@ impl super::AccDisp for Assign {
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
         acc: &mut Box<app::Account>,
+        session: &mut Session,
     ) {
-        // If any new vopes, add them in
-        for v in acc.get_portfolio().view_vopes().values() {
-            if !self.vope_list.contains_key(&v.name) {
-                self.vope_list
-                    .insert(v.name.clone(), (false, v.budget.as_f32()));
+        // ---- one-time: apply the remembered user, if it still exists ----
+        if !self.user_initialized {
+            self.user_initialized = true;
+            if let Some(last) = session.prefs.last_user.clone() {
+                if let Some(pos) = acc.get_users().keys().position(|k| *k == last) {
+                    self.user_idx = pos;
+                }
             }
         }
 
-        self.update_top_panel(ctx, frame, acc);
-        self.update_bottom_panel(ctx, frame, acc);
-        self.update_center_panel(ctx, frame, acc);
+        // ---- sync the envelope grid with the account ----
+        let current: Vec<(String, String)> = acc
+            .get_portfolio()
+            .view_vopes()
+            .iter()
+            .map(|(id, env)| (id.clone(), env.name.clone()))
+            .collect();
+        self.model.sync_envelopes(&current);
+        for row in &self.model.envelopes {
+            self.amount_texts.entry(row.id.clone()).or_default();
+        }
+
+        // ---- Amounts-mode text buffers -> model (once per frame) ----
+        let parse_errors = self.sync_amount_inputs();
+
+        // ---- resolve the transaction on deck (cloned to end the borrow) ----
+        let pending_count = acc.pending_ids().len();
+        let tx_on_deck = acc
+            .pending_ids()
+            .first()
+            .and_then(|id| acc.get_transaction(id))
+            .map(|tx| {
+                (
+                    tx.date().to_string(),
+                    tx.description().to_string(),
+                    tx.amount(),
+                )
+            });
+
+        self.update_top_panel(ctx, frame, acc, session, pending_count);
+        self.update_center_panel(ctx, frame, acc, session, tx_on_deck.as_ref(), &parse_errors);
+        self.update_bottom_panel(ctx, frame, acc, session, tx_on_deck.as_ref(), &parse_errors);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assign_with_two_envelopes() -> Assign {
+        let mut assign = Assign::new();
+        assign.model.sync_envelopes(&[
+            ("e1".to_string(), "Food".to_string()),
+            ("e2".to_string(), "Fun".to_string()),
+        ]);
+        assign
+    }
+
+    #[test]
+    fn sync_amount_inputs_ignores_non_amounts_modes() {
+        let mut assign = assign_with_two_envelopes();
+        assign.model.envelopes[0].selected = true;
+        assign.amount_texts.insert("e1".to_string(), "5.00".to_string());
+        assert!(assign.sync_amount_inputs().is_empty());
+        assert_eq!(assign.model.envelopes[0].amount, Money::ZERO);
+    }
+
+    #[test]
+    fn sync_amount_inputs_parses_selected_rows() {
+        let mut assign = assign_with_two_envelopes();
+        assign.model.mode = AssignMode::Amounts;
+        assign.model.envelopes[0].selected = true;
+        assign.model.envelopes[1].selected = true;
+        assign.amount_texts.insert("e1".to_string(), "10.50".to_string());
+        assign.amount_texts.insert("e2".to_string(), "-2.25".to_string());
+        assert!(assign.sync_amount_inputs().is_empty());
+        assert_eq!(
+            assign.model.envelopes[0].amount,
+            Money::parse("10.50").unwrap()
+        );
+        assert_eq!(
+            assign.model.envelopes[1].amount,
+            Money::parse("-2.25").unwrap()
+        );
+    }
+
+    #[test]
+    fn sync_amount_inputs_reports_bad_and_skips_unselected() {
+        let mut assign = assign_with_two_envelopes();
+        assign.model.mode = AssignMode::Amounts;
+        assign.model.envelopes[0].selected = true;
+        // e2 stays unselected: its (invalid) buffer must not be parsed.
+        assign.amount_texts.insert("e1".to_string(), "10.00".to_string());
+        assign.amount_texts.insert("e2".to_string(), "abc".to_string());
+        assert!(assign.sync_amount_inputs().is_empty());
+
+        assign.model.envelopes[1].selected = true;
+        let errors = assign.sync_amount_inputs();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Fun:"));
+        // The invalid row keeps its previous (zero) amount.
+        assert_eq!(assign.model.envelopes[1].amount, Money::ZERO);
+    }
+
+    #[test]
+    fn remember_user_stores_id_in_prefs() {
+        let mut assign = Assign::new();
+        let mut session = crate::wrap_app::Session::new();
+        assign.remember_user(&mut session, Some("alice"));
+        assert_eq!(session.prefs.last_user.as_deref(), Some("alice"));
+        // A None (no user selected) leaves the remembered user untouched.
+        assign.remember_user(&mut session, None);
+        assert_eq!(session.prefs.last_user.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn default_assign_starts_without_user_or_selection() {
+        let assign = Assign::default();
+        assert_eq!(assign.user_idx, ADD_USER);
+        assert!(!assign.show_add_user);
+        assert!(assign.model.envelopes.is_empty());
+        assert!(assign.model.selected_ids().is_empty());
     }
 }

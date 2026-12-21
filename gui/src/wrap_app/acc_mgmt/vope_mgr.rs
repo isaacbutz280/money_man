@@ -1,4 +1,5 @@
 // Library imports
+use crate::wrap_app::Session;
 use eframe::egui;
 
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
@@ -59,6 +60,7 @@ impl super::AccDisp for VopeMgr {
         _ctx: &egui::Context,
         _frame: &mut eframe::Frame,
         _acc: &mut Box<app::Account>,
+        _session: &mut Session,
     ) {
         // let Self {
         //     selected,
