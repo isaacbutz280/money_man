@@ -192,6 +192,18 @@ pub(crate) fn compute_shares(
         .collect())
 }
 
+/// Pure preview of how `amount` splits under `spec`, without touching any
+/// account (Phase 6a step 0). Reuses the exact share math the assign
+/// operation uses, so the GUI can show a live breakdown. Envelope existence
+/// is NOT checked here — callers validate ids against the account (see
+/// [`assign_transaction_v2`]); [`AssignSpec::Ignore`] previews as empty.
+pub fn preview_shares(
+    spec: &AssignSpec,
+    amount: Money,
+) -> Result<Vec<(EnvelopeId, Money)>, AssignError> {
+    compute_shares(amount, spec)
+}
+
 /// Selection invariants: non-empty, no duplicate envelope ids.
 fn check_selection(ids: &[EnvelopeId]) -> Result<(), AssignError> {
     if ids.is_empty() {

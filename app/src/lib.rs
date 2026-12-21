@@ -124,6 +124,39 @@ impl fmt::Display for AccountError {
 
 impl error::Error for AccountError {}
 
+/// Errors from [`Account::backup_before_save`] (Phase 6a step 0).
+#[derive(Debug)]
+pub enum BackupError {
+    /// The account path could not be inspected, or has no file name.
+    Io {
+        path: path::PathBuf,
+        source: std::io::Error,
+    },
+    /// Copying the account file to its `.bak` failed.
+    Copy {
+        from: path::PathBuf,
+        to: path::PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackupError::Io { path, source } => {
+                write!(f, "could not inspect account file {:?}: {}", path, source)
+            }
+            BackupError::Copy { from, to, source } => write!(
+                f,
+                "could not copy account file {:?} to backup {:?}: {}",
+                from, to, source
+            ),
+        }
+    }
+}
+
+impl error::Error for BackupError {}
+
 /**
  * A user known to the account. `assigned_by` / `performed_by` references on
  * transactions point at these ids; structural validation rejects unknown
@@ -309,6 +342,56 @@ impl Account {
         Ok(())
     }
 
+    /// Copies the on-disk account file to `<dir>/<YYYY-MM-DD>_<file>.bak`
+    /// (Phase 6a step 0), dated with `now` (UTC), as a safety net before a
+    /// save. Never overwrites an existing same-day backup — returns
+    /// `Ok(None)` in that case. Returns `Ok(None)` when there is no account
+    /// file on disk yet (e.g. a brand-new account that was never saved).
+    pub fn backup_before_save(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<path::PathBuf>, BackupError> {
+        let src = &self.path;
+        let meta = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(BackupError::Io {
+                    path: src.clone(),
+                    source: e,
+                })
+            }
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let file_name = match src.file_name() {
+            Some(name) => name,
+            None => {
+                return Err(BackupError::Io {
+                    path: src.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "account path has no file name",
+                    ),
+                })
+            }
+        };
+        let date = now.format("%Y-%m-%d").to_string();
+        let dest = src.with_file_name(format!("{}_{}.bak", date, file_name.to_string_lossy()));
+        if dest.exists() {
+            // Same-day backup already exists: never overwrite it.
+            return Ok(None);
+        }
+        std::fs::copy(src, &dest).map_err(|source| BackupError::Copy {
+            from: src.clone(),
+            to: dest.clone(),
+            source,
+        })?;
+        log::info!("Backed up account file to {:?}", dest);
+        Ok(Some(dest))
+    }
+
     /// Assembles an account from parts (crate-internal; used by migration and
     /// tests). `schema_version` is stored as given.
     pub(crate) fn assemble(
@@ -443,58 +526,132 @@ impl Account {
     }
 
     /// Summary of the topmost undo entry, if there is one that can be
-    /// undone (Phase 4). Returns `None` for an empty stack or for a top
-    /// entry that cannot be summarized (Phase 3 entries without state
-    /// information, or kinds undo does not handle).
+    /// undone (Phase 4; Phase 6a step 0 extends it to transfers and
+    /// adjustments). Returns `None` for an empty stack, or for a top entry
+    /// that cannot be undone or summarized (placeholder transfer entries,
+    /// entries whose canonical record is missing or of the wrong kind).
     pub fn peek_undo(&self) -> Option<undo::UndoSummary> {
         let entry = self.port.view_undo_stack().last()?;
-        let (tx_id, state_before, state_after, after_allocs, performed_by, performed_at) =
-            match entry {
-                portfolio::UndoEntry::Assignment {
-                    transaction_id,
-                    before_state: Some(bs),
-                    after_state: Some(as_),
-                    after_allocations,
-                    performed_by,
-                    performed_at,
-                    ..
-                } => (
-                    transaction_id.clone(),
-                    *bs,
-                    *as_,
-                    after_allocations.clone(),
-                    performed_by.clone(),
-                    performed_at.clone(),
-                ),
-                _ => return None,
-            };
-        let tx = self.port.view_transactions().get(&tx_id)?;
-        let transaction::Transaction::Bank(bank) = tx else {
-            return None;
-        };
-        let envelopes_after = after_allocs
-            .iter()
-            .map(|(env_id, amt)| {
-                let name = self
-                    .port
-                    .view_vopes()
-                    .get(env_id)
-                    .map(|e| e.name.clone())
-                    .unwrap_or_else(|| env_id.clone());
-                (name, *amt)
-            })
-            .collect();
-        Some(undo::UndoSummary {
-            transaction_id: tx_id,
-            description: bank.description.clone(),
-            date: bank.date.to_string(),
-            amount: bank.amount,
-            state_before,
-            state_after,
-            envelopes_after,
-            performed_by,
-            performed_at,
-        })
+        match entry {
+            portfolio::UndoEntry::Assignment {
+                transaction_id,
+                before_state: Some(bs),
+                after_state: Some(as_),
+                after_allocations,
+                performed_by,
+                performed_at,
+                ..
+            } => {
+                let tx = self.port.view_transactions().get(transaction_id.as_str())?;
+                let transaction::Transaction::Bank(bank) = tx else {
+                    return None;
+                };
+                let envelopes_after: Vec<(String, Money)> = after_allocations
+                    .iter()
+                    .map(|(env_id, amt)| (self.envelope_name(env_id), *amt))
+                    .collect();
+                let description = if envelopes_after.is_empty() {
+                    format!("Ignored {} {}", bank.description, bank.amount)
+                } else {
+                    let names: Vec<&str> =
+                        envelopes_after.iter().map(|(n, _)| n.as_str()).collect();
+                    format!(
+                        "Assigned {} {} to {}",
+                        bank.description,
+                        bank.amount,
+                        names.join(", ")
+                    )
+                };
+                Some(undo::UndoSummary {
+                    kind: undo::UndoKind::Assignment,
+                    transaction_id: transaction_id.clone(),
+                    description,
+                    date: bank.date.to_string(),
+                    amount: bank.amount,
+                    state_before: Some(*bs),
+                    state_after: Some(*as_),
+                    envelopes_after,
+                    performed_by: performed_by.clone(),
+                    performed_at: performed_at.clone(),
+                })
+            }
+            portfolio::UndoEntry::Transfer {
+                transaction_id: Some(tx_id),
+                from_envelope_id,
+                to_envelope_id,
+                amount,
+                performed_by,
+                performed_at,
+                ..
+            } => {
+                let tx = self.port.view_transactions().get(tx_id.as_str())?;
+                if !matches!(
+                    tx,
+                    transaction::Transaction::EnvelopeTransfer { .. }
+                ) {
+                    return None;
+                }
+                let from_name = self.envelope_name(from_envelope_id);
+                let to_name = self.envelope_name(to_envelope_id);
+                let description = format!(
+                    "Transfer {} {} -> {}",
+                    amount, from_name, to_name
+                );
+                let from_delta = amount.checked_neg().unwrap_or(Money::ZERO);
+                Some(undo::UndoSummary {
+                    kind: undo::UndoKind::Transfer,
+                    transaction_id: tx_id.clone(),
+                    description,
+                    date: tx.date().to_string(),
+                    amount: *amount,
+                    state_before: None,
+                    state_after: None,
+                    envelopes_after: vec![(from_name, from_delta), (to_name, *amount)],
+                    performed_by: performed_by.clone(),
+                    performed_at: performed_at.clone().unwrap_or_default(),
+                })
+            }
+            portfolio::UndoEntry::Adjustment {
+                transaction_id,
+                envelope_id,
+                amount,
+                performed_by,
+                performed_at,
+                ..
+            } => {
+                let tx = self.port.view_transactions().get(transaction_id.as_str())?;
+                if !matches!(tx, transaction::Transaction::BalanceAdjustment { .. }) {
+                    return None;
+                }
+                let env_name = self.envelope_name(envelope_id);
+                let description = format!("Balance adjustment {} {}", env_name, amount);
+                Some(undo::UndoSummary {
+                    kind: undo::UndoKind::Adjustment,
+                    transaction_id: transaction_id.clone(),
+                    description,
+                    date: tx.date().to_string(),
+                    amount: *amount,
+                    state_before: None,
+                    state_after: None,
+                    envelopes_after: vec![(env_name, *amount)],
+                    performed_by: performed_by.clone(),
+                    performed_at: performed_at.clone().unwrap_or_default(),
+                })
+            }
+            // Placeholder transfer entries (no transaction_id) are refused by
+            // undo as unsupported; nothing to summarize.
+            _ => None,
+        }
+    }
+
+    /// Envelope display name by id, falling back to the id itself when the
+    /// envelope is unknown (defensive; validated files always resolve).
+    fn envelope_name(&self, env_id: &str) -> String {
+        self.port
+            .view_vopes()
+            .get(env_id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| env_id.to_string())
     }
 
     /// Undoes the topmost entry (Phase 4 assignments; Phase 5 envelope

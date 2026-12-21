@@ -835,8 +835,8 @@ fn undo_stack_persists_and_round_trips_through_save_open() {
     assert_eq!(acc.get_portfolio().view_undo_stack().len(), 1);
     let peek = acc.peek_undo().expect("peek after reopen");
     assert_eq!(peek.transaction_id, id);
-    assert_eq!(peek.state_before, TxState::Pending);
-    assert_eq!(peek.state_after, TxState::Assigned);
+    assert_eq!(peek.state_before, Some(TxState::Pending));
+    assert_eq!(peek.state_after, Some(TxState::Assigned));
 
     acc.undo_last().expect("undo after reopen");
     assert_eq!(acc.tx_state(&id), Some(TxState::Pending));
@@ -865,11 +865,13 @@ fn peek_undo_summarizes_top_entry() {
     .expect("assign");
     let peek = acc.peek_undo().expect("peek");
     assert_eq!(peek.transaction_id, id);
-    assert_eq!(peek.description, "PEEK ME");
+    // Phase 6a step 0: description is human-readable undo text.
+    assert_eq!(peek.description, "Assigned PEEK ME $-9.00 to Food, Fun");
+    assert_eq!(peek.kind, app::undo::UndoKind::Assignment);
     assert_eq!(peek.date, "2024-01-15");
     assert_eq!(peek.amount, Money::from_minor_units(-900));
-    assert_eq!(peek.state_before, TxState::Pending);
-    assert_eq!(peek.state_after, TxState::Assigned);
+    assert_eq!(peek.state_before, Some(TxState::Pending));
+    assert_eq!(peek.state_after, Some(TxState::Assigned));
     assert_eq!(peek.performed_by.as_deref(), Some("u1"));
     let names: Vec<&str> = peek.envelopes_after.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, vec!["Food", "Fun"]);

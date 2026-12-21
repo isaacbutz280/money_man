@@ -1444,7 +1444,7 @@ fn undo_stack_capped_at_fifty_entries() {
 }
 
 #[test]
-fn peek_undo_returns_none_for_phase5_entries() {
+fn peek_undo_summarizes_phase5_entries() {
     let dir = temp_dir("peek_phase5");
     let now = fixed_now();
     let mut acc = open_ok(&dir, &account_json(op_users(), &op_envelopes(), "{}", "[]"));
@@ -1457,12 +1457,18 @@ fn peek_undo_returns_none_for_phase5_entries() {
         now,
     )
     .expect("transfer");
-    // Phase 5 entries have no lifecycle state; the assignment-only summary
-    // reports nothing rather than guessing.
-    assert!(acc.peek_undo().is_none());
+    // Phase 6a step 0: transfers and adjustments are summarized too, with
+    // no lifecycle state (those records are removed on undo).
+    let peek = acc.peek_undo().expect("peek after transfer");
+    assert_eq!(peek.kind, app::undo::UndoKind::Transfer);
+    assert_eq!(peek.state_before, None);
+    assert_eq!(peek.state_after, None);
     acc.adjust_envelope_balance("gas", Money::from_minor_units(500), None, None, now)
         .expect("adjustment");
-    assert!(acc.peek_undo().is_none());
+    let peek = acc.peek_undo().expect("peek after adjustment");
+    assert_eq!(peek.kind, app::undo::UndoKind::Adjustment);
+    assert_eq!(peek.state_before, None);
+    assert_eq!(peek.state_after, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -69,23 +69,44 @@ impl fmt::Display for UndoError {
 
 impl std::error::Error for UndoError {}
 
+/// Which kind of operation an [`UndoSummary`] reverts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoKind {
+    /// An assignment (or ignore) of a bank transaction.
+    Assignment,
+    /// A transfer between two envelopes (Phase 5).
+    Transfer,
+    /// A balance adjustment on one envelope (Phase 5).
+    Adjustment,
+}
+
 /// Summary of the topmost undo entry, for `Account::peek_undo`.
+///
+/// Covers assignments, transfers and adjustments (Phase 6a step 0):
+/// [`description`](UndoSummary::description) is human-readable text built
+/// from the canonical record and the envelope names (e.g.
+/// `Assigned Market $-42.10 to Groceries`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoSummary {
+    /// Which operation the entry reverts.
+    pub kind: UndoKind,
     /// Canonical transaction id the entry refers to.
     pub transaction_id: String,
-    /// Transaction description (from the canonical record).
+    /// Human-readable summary of what undoing will revert.
     pub description: String,
     /// Transaction date (ISO-8601, from the canonical record).
     pub date: String,
-    /// Transaction amount.
+    /// Transaction amount (signed delta for adjustments, positive for
+    /// transfers).
     pub amount: Money,
-    /// State the transaction was in before the operation.
-    pub state_before: TxState,
-    /// State the operation put the transaction in.
-    pub state_after: TxState,
+    /// Lifecycle states for assignment entries; `None` for transfer and
+    /// adjustment entries (those records are removed on undo — there is no
+    /// lifecycle state to restore).
+    pub state_before: Option<TxState>,
+    pub state_after: Option<TxState>,
     /// `(envelope name, amount)` pairs the operation allocated to, in
-    /// envelope-id order (empty for ignore entries).
+    /// envelope-id order (empty for ignore entries; from/to for transfers;
+    /// the single envelope and its delta for adjustments).
     pub envelopes_after: Vec<(String, Money)>,
     /// User who performed the operation, if known.
     pub performed_by: Option<String>,
