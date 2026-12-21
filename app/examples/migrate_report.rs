@@ -3,7 +3,7 @@
 //!
 //! Usage:
 //!   cargo run -p app --example migrate_report -- \
-//!     [--verbose] [--history archive|preserve] [--check-csv <file>]... \
+//!     [--verbose] [--history archive|preserve] [--check-csv <file>...]... \
 //!     <source> <destination>
 //!
 //! Migrates an unversioned legacy account file to schema v2 and prints a
@@ -12,9 +12,12 @@
 //! envelope's stored balance/budget verbatim and archives all legacy
 //! transactions into the Ignore bucket, so re-importing the old bank CSVs
 //! shows nothing as new; `preserve` keeps the Phase 3 allocation-preserving
-//! behavior. `--check-csv <file>` (repeatable) loads the migrated account in
-//! memory and dry-run classifies each CSV row (no saving), printing per-file
-//! counts. The default output never prints transaction descriptions;
+//! behavior. `--check-csv <file>...` (repeatable) loads the migrated account
+//! in memory and dry-run classifies each CSV row (no saving), printing
+//! per-file counts. Each occurrence accepts one or more paths (shell-glob
+//! friendly: `--check-csv *.csv` works); the last two free arguments are
+//! reserved for `<source> <destination>`. The default output never prints
+//! transaction descriptions;
 //! `--verbose` appends one compact line per warning, which may include
 //! descriptions. Exits non-zero only on migration errors; the `--check-csv`
 //! dry-run is informational and leaves the exit code at 0. Refuses to run when
@@ -30,6 +33,30 @@ fn main() -> ExitCode {
     let mut history = app::migration::HistoryMode::Archive; // CLI default
     let mut check_csv: Vec<PathBuf> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
+
+    // Pre-pass: `--check-csv` accepts one or more paths, so mark the
+    // `--history` value (never a CSV path or positional) and count the free
+    // (non-flag, non-history-value) arguments after each index. A CSV path
+    // is consumed only while at least `2 - positional.len()` free arguments
+    // remain for `<source> <destination>` — that keeps both argument orders
+    // working: `--check-csv a.csv b.csv src dst` and `src dst --check-csv a b`.
+    let mut history_value = vec![false; args.len()];
+    let mut j = 0;
+    while j < args.len() {
+        if args[j] == "--history" && j + 1 < args.len() {
+            history_value[j + 1] = true;
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+    let free: Vec<bool> = (0..args.len())
+        .map(|k| !args[k].starts_with("--") && !history_value[k])
+        .collect();
+    let mut suffix_free = vec![0usize; args.len() + 1];
+    for k in (0..args.len()).rev() {
+        suffix_free[k] = suffix_free[k + 1] + usize::from(free[k]);
+    }
 
     let mut i = 0;
     while i < args.len() {
@@ -57,12 +84,21 @@ fn main() -> ExitCode {
                 i += 2;
             }
             "--check-csv" => {
-                if i + 1 >= args.len() {
+                i += 1;
+                let mut got_any = false;
+                let needed_for_positional = 2usize.saturating_sub(positional.len());
+                while i < args.len()
+                    && free[i]
+                    && suffix_free[i + 1] >= needed_for_positional
+                {
+                    check_csv.push(PathBuf::from(&args[i]));
+                    got_any = true;
+                    i += 1;
+                }
+                if !got_any {
                     eprintln!("error: --check-csv requires a file path");
                     return ExitCode::from(2);
                 }
-                check_csv.push(PathBuf::from(&args[i + 1]));
-                i += 2;
             }
             other if other.starts_with("--") => {
                 eprintln!("error: unknown option '{other}'");
@@ -77,7 +113,7 @@ fn main() -> ExitCode {
 
     if positional.len() != 2 {
         eprintln!(
-            "usage: migrate_report [--verbose] [--history archive|preserve] [--check-csv <file>]... <source> <destination>"
+            "usage: migrate_report [--verbose] [--history archive|preserve] [--check-csv <file>...]... <source> <destination>"
         );
         return ExitCode::from(2);
     }
@@ -115,9 +151,7 @@ fn main() -> ExitCode {
                 for csv in &check_csv {
                     match app::migration::check_csv_dry_run(&account, csv) {
                         Ok(check) => print_check(csv, &check),
-                        Err(err) => {
-                            eprintln!("check-csv: cannot read {}: {err}", csv.display())
-                        }
+                        Err(err) => eprintln!("check-csv: {}: {err}", csv.display()),
                     }
                 }
             }
@@ -132,9 +166,17 @@ fn main() -> ExitCode {
 /// descriptions (counts, date ranges and the file path only).
 fn print_check(csv: &Path, check: &app::migration::CsvCheck) {
     println!("check-csv: {}", csv.display());
+    match check.format {
+        Some(format) => println!("  format: {format}"),
+        None => println!("  format: (unknown)"),
+    }
     println!(
-        "  rows read: {} | row errors: {} | already known: {} | new: {}",
-        check.rows_read, check.row_errors, check.already_known, check.new
+        "  rows read: {} | row errors: {} | skipped: {} | already known: {} | new: {}",
+        check.rows_read,
+        check.row_errors,
+        check.skipped_by_status,
+        check.already_known,
+        check.new
     );
     match (&check.new_date_min, &check.new_date_max) {
         (Some(min), Some(max)) => println!("  new rows date range: {min} .. {max}"),

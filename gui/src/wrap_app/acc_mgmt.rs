@@ -6,6 +6,8 @@ use eframe::egui;
 mod assign;
 // Pure assign model (Phase 6a step 3), used by the Assign screen (step 4).
 mod assign_model;
+// Pure import-report text formatting (Phase 6b), unit tested.
+mod import_report;
 mod home;
 mod vope_mgr;
 

@@ -1610,6 +1610,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// import. Nothing here prints transaction descriptions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CsvCheck {
+    /// Detected CSV layout, if the file was recognized (Phase 6b).
+    pub format: Option<import::CsvFormat>,
     /// Data rows seen (header excluded): `rows_read == parsed + row_errors`.
     pub rows_read: usize,
     /// Rejected rows (bad date/amount/column count/empty description).
@@ -1644,6 +1646,7 @@ pub fn check_csv_dry_run(
     let newest_known = port.view_transactions().values().map(|t| t.date()).max();
 
     let mut result = CsvCheck {
+        format: parsed.format,
         rows_read: parsed.rows.len() + parsed.errors.len() + parsed.skipped_by_status,
         row_errors: parsed.errors.len(),
         skipped_by_status: parsed.skipped_by_status,

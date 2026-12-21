@@ -1,11 +1,11 @@
-//! Assignment screen (Phase 6a step 4).
+//! Assignment screen (Phase 6a step 4, extended in Phase 6b).
 //!
-//! Imports a bank CSV into the account's pending queue, then walks the queue
-//! one transaction at a time: select envelopes (even / weighted / exact
-//! amounts), optionally attach a note and a user, and commit through
-//! [`app::Account::assign_transaction_v2`]. All business logic and money math
-//! live in `app`; this file is rendering and input handling around the pure
-//! [`AssignModel`].
+//! Imports one or more raw bank CSV exports into the account's pending queue,
+//! then walks the queue one transaction at a time: select envelopes (even /
+//! weighted / exact amounts), optionally attach a note and a user, and commit
+//! through [`app::Account::assign_transaction_v2`]. All business logic and
+//! money math live in `app`; this file is rendering and input handling around
+//! the pure [`AssignModel`] and [`import_report`].
 
 use std::collections::HashMap;
 
@@ -18,6 +18,7 @@ use app::envelope::slugify_name;
 use app::money::Money;
 
 use super::assign_model::{AssignMode, AssignModel};
+use super::import_report;
 use crate::wrap_app::Session;
 
 /// ComboBox sentinel for the "Add user…" entry (never a valid user index).
@@ -39,6 +40,9 @@ pub struct Assign {
     /// Per-envelope text buffers for Amounts mode (kept outside the pure
     /// model so the model only ever stores parsed `Money`).
     amount_texts: HashMap<String, String>,
+    /// Result of the last multi-file import (Phase 6b), rendered in the
+    /// collapsible "Details" / "Rows skipped" sections.
+    last_import: Option<app::import::MultiImportReport>,
 }
 
 impl Default for Assign {
@@ -57,6 +61,7 @@ impl Assign {
             new_username: String::new(),
             new_display_name: String::new(),
             amount_texts: HashMap::new(),
+            last_import: None,
         }
     }
 
@@ -80,14 +85,19 @@ impl Assign {
         errors
     }
 
+    /// Multi-select CSV import (Phase 6b): opens a multi-file picker and
+    /// imports every selected file through
+    /// [`app::Account::import_csv_files_and_save`] with default options
+    /// (rows whose Status is "pending" are skipped). The account is saved
+    /// once at the end, only if something was imported.
     fn import_csv(&mut self, acc: &mut Box<app::Account>, session: &mut Session) {
-        let path = match FileDialog::new()
+        let paths = match FileDialog::new()
             .add_filter("CSV file", &["csv"])
             .add_filter("All files", &["*"])
-            .show_open_single_file()
+            .show_open_multiple_file()
         {
-            Ok(Some(path)) => path,
-            Ok(None) => return, // user cancelled
+            Ok(paths) if !paths.is_empty() => paths,
+            Ok(_) => return, // user cancelled (empty selection)
             Err(e) => {
                 session
                     .status
@@ -96,22 +106,58 @@ impl Assign {
             }
         };
 
-        match acc.import_csv(&path) {
+        match acc.import_csv_files_and_save(&paths, &app::import::ImportOptions::default()) {
             Ok(report) => {
-                for row_error in &report.row_errors {
-                    log::warn!("CSV row skipped: {row_error}");
+                for line in import_report::row_error_lines(&report.files) {
+                    log::warn!("CSV row skipped: {line}");
                 }
-                session.status.set_info(format!(
-                    "CSV import: {} new, {} already known, {} duplicates, {} row errors",
-                    report.imported,
-                    report.already_known,
-                    report.duplicate_in_file,
-                    report.row_errors.len()
-                ));
-                // Persist through the save guard (backup first, retry state).
-                session.save_account(acc);
+                session.status.set_info(import_report::status_line(&report.totals));
+                self.last_import = Some(report);
             }
             Err(e) => session.status.set_error(format!("Import failed: {e}")),
+        }
+    }
+
+    /// Collapsible "Details" table and "Rows skipped" list for the last
+    /// import. Pure rendering of [`import_report`] output; failed files are
+    /// drawn in red.
+    fn import_details(ui: &mut egui::Ui, report: &app::import::MultiImportReport) {
+        egui::CollapsingHeader::new("Details")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("import_details_grid")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("File");
+                        ui.strong("Format");
+                        ui.strong("Result");
+                        ui.end_row();
+                        for row in import_report::detail_rows(&report.files) {
+                            if row.failed {
+                                ui.colored_label(egui::Color32::RED, &row.name);
+                            } else {
+                                ui.label(&row.name);
+                            }
+                            ui.label(&row.format);
+                            if row.failed {
+                                ui.colored_label(egui::Color32::RED, &row.message);
+                            } else {
+                                ui.label(&row.counts);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        let skipped = import_report::row_error_lines(&report.files);
+        if !skipped.is_empty() {
+            egui::CollapsingHeader::new(format!("Rows skipped ({})", skipped.len()))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for line in &skipped {
+                        ui.monospace(line);
+                    }
+                });
         }
     }
 
@@ -133,6 +179,9 @@ impl Assign {
                 ui.separator();
                 ui.label(format!("{pending_count} pending"));
             });
+            if let Some(report) = &self.last_import {
+                Self::import_details(ui, report);
+            }
         });
     }
 
