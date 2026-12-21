@@ -527,3 +527,116 @@ fn import_csv_files_and_save_saves_only_when_something_was_imported() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Equivalence with the old Python-script output (Phase 6b step 3)
+// ---------------------------------------------------------------------------
+
+/// The same four transactions as `bank_layout_a.csv`, written the way the
+/// old Python script did: Debit negated ("-value"), Credit verbatim.
+const SIMPLE_EQUIVALENT_CSV: &str = "\
+Date,Description,Amount
+01/15/2024,Groceries Store Purchase,-85.25
+01/16/2024,Employer Payroll Deposit,1422.51
+01/17/2024,Interest Payment,.11
+9/2/2024,Online Store Purchase,-19.99
+";
+
+#[test]
+fn bank_export_matches_simple_file_from_the_old_script() {
+    let mut acc_bank = open_empty_account("equiv_bank");
+    let mut acc_simple = open_empty_account("equiv_simple");
+    acc_bank
+        .import_csv(&fixture("bank_layout_a.csv"))
+        .expect("bank import");
+    acc_simple
+        .import_csv_reader(std::io::Cursor::new(SIMPLE_EQUIVALENT_CSV))
+        .expect("simple import");
+
+    // The simple file's 4 transactions all exist in the bank import with
+    // identical fingerprint ids, amounts and dates.
+    let bank_ids = acc_bank.pending_ids().to_vec();
+    let simple_ids = acc_simple.pending_ids().to_vec();
+    assert_eq!(simple_ids.len(), 4);
+    assert_eq!(bank_ids.len(), 6); // 4 + the two extra clean layout-A rows
+
+    let expected: &[(&str, i64)] = &[
+        ("Groceries Store Purchase", -8525),
+        ("Employer Payroll Deposit", 142251),
+        ("Interest Payment", 11),
+        ("Online Store Purchase", -1999),
+    ];
+    for (desc, minor) in expected {
+        let date = match *desc {
+            "Groceries Store Purchase" => "2024-01-15",
+            "Employer Payroll Deposit" => "2024-01-16",
+            "Interest Payment" => "2024-01-17",
+            _ => "2024-09-02",
+        };
+        let id = app::fingerprint::transaction_id(
+            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("valid date"),
+            desc,
+            app::money::Money::from_minor_units(*minor),
+        );
+        // Identical fingerprint ids in both accounts.
+        assert!(bank_ids.contains(&id), "bank import missing {id}");
+        assert!(simple_ids.contains(&id), "simple import missing {id}");
+        let t_bank = acc_bank.get_transaction(&id).expect("bank tx");
+        let t_simple = acc_simple.get_transaction(&id).expect("simple tx");
+        assert_eq!(t_bank.amount(), t_simple.amount());
+        assert_eq!(t_bank.amount().minor_units(), *minor);
+        assert_eq!(t_bank.date(), t_simple.date());
+    }
+    assert_clean(&acc_bank);
+    assert_clean(&acc_simple);
+}
+
+#[test]
+fn layout_a_and_layout_b_with_same_transactions_give_same_ids() {
+    let mut acc_a = open_empty_account("ids_a");
+    let mut acc_b = open_empty_account("ids_b");
+    acc_a
+        .import_csv(&fixture("bank_layout_a.csv"))
+        .expect("layout A import");
+    acc_b
+        .import_csv(&fixture("bank_layout_b.csv"))
+        .expect("layout B import");
+
+    // Layout B holds four of layout A's transactions: same ids, amounts, dates.
+    let a_ids = acc_a.pending_ids().to_vec();
+    let b_ids = acc_b.pending_ids().to_vec();
+    assert_eq!(b_ids.len(), 4);
+    for id in &b_ids {
+        assert!(a_ids.contains(id), "layout A missing {id}");
+        let ta = acc_a.get_transaction(id).expect("tx in A");
+        let tb = acc_b.get_transaction(id).expect("tx in B");
+        assert_eq!(ta.amount(), tb.amount());
+        assert_eq!(ta.date(), tb.date());
+        assert_eq!(ta.description(), tb.description());
+    }
+    assert_clean(&acc_a);
+    assert_clean(&acc_b);
+}
+
+#[test]
+fn simple_format_import_report_is_unchanged() {
+    // bank_sample.csv: 8 data rows, 4 usable, 4 row errors (pinned by phase3).
+    let mut acc = open_empty_account("simple_report");
+    let report = acc.import_csv(&fixture("bank_sample.csv")).expect("import");
+    assert_eq!(report.rows_read, 8);
+    assert_eq!(report.imported, 4);
+    assert_eq!(report.already_known, 0);
+    assert_eq!(report.duplicate_in_file, 0);
+    assert_eq!(report.skipped_by_status, 0);
+    assert_eq!(report.row_errors.len(), 4);
+    // Every data row lands in exactly one bucket.
+    assert_eq!(
+        report.rows_read,
+        report.imported
+            + report.already_known
+            + report.duplicate_in_file
+            + report.skipped_by_status
+            + report.row_errors.len()
+    );
+    assert_clean(&acc);
+}
