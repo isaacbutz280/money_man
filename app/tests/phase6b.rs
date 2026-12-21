@@ -317,3 +317,213 @@ fn importing_layout_a_populates_pending_queue_and_is_clean() {
     assert_eq!(acc.pending_ids().len(), 6);
     assert_clean(&acc);
 }
+
+// ---------------------------------------------------------------------------
+// Multi-file import (Phase 6b step 2)
+// ---------------------------------------------------------------------------
+
+/// Writes `text` to `<temp>/<name>` and returns the path.
+fn write_csv_in(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).expect("write csv");
+    path
+}
+
+/// One bank-format data row: `Post Date,Description,Debit,Credit,Status`.
+fn bank_row(date: &str, desc: &str, debit: &str, credit: &str) -> String {
+    format!("{date},{desc},{debit},{credit},Posted\n")
+}
+
+const BANK_HEADER: &str = "Post Date,Description,Debit,Credit,Status\n";
+
+/// Six rows shared by both exports (fingerprint-identical in either file),
+/// including a sub-dollar credit, a quoted thousands separator and a
+/// non-padded date.
+fn shared_rows() -> Vec<String> {
+    vec![
+        bank_row("01/10/2024", "Shared One", "10.10", ""),
+        bank_row("01/11/2024", "Shared Two", "", "20.20"),
+        bank_row("01/12/2024", "Shared Three", "", ".11"),
+        bank_row("01/13/2024", "Shared Four", "\"1,234.56\"", ""),
+        bank_row("01/14/2024", "Shared Five", "", "5.00"),
+        bank_row("9/2/2024", "Shared Six", ".50", ""),
+    ]
+}
+
+#[test]
+fn import_csv_files_processes_files_in_name_order() {
+    let dir = std::env::temp_dir().join(format!(
+        "money_man_phase6b_order_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mut acc = open_empty_account("order");
+
+    let z = write_csv_in(&dir, "z_last.csv", &format!("{BANK_HEADER}{}", bank_row("01/10/2024", "Z Row", "1.00", "")));
+    let a = write_csv_in(&dir, "a_first.csv", &format!("{BANK_HEADER}{}", bank_row("01/11/2024", "A Row", "2.00", "")));
+    // Passed in reverse-name order on purpose.
+    let report = acc.import_csv_files(&[z, a], &ImportOptions::default());
+
+    let names: Vec<&str> = report.files.iter().map(|f| f.file_name.as_str()).collect();
+    assert_eq!(names, vec!["a_first.csv", "z_last.csv"]);
+    assert_eq!(report.totals.files_ok, 2);
+    assert_eq!(report.totals.imported, 2);
+    assert_eq!(acc.pending_ids().len(), 2);
+    assert_clean(&acc);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlapping_exports_converge_in_either_order() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir_a = std::env::temp_dir().join(format!("money_man_phase6b_overlap_a_{stamp}"));
+    let dir_b = std::env::temp_dir().join(format!("money_man_phase6b_overlap_b_{stamp}"));
+    for dir in [&dir_a, &dir_b] {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).expect("create temp dir");
+    }
+
+    // Export A: 6 shared rows + 2 unique; export B: the same 6 + 2 others.
+    let mut text_a = String::from(BANK_HEADER);
+    text_a.push_str(&shared_rows().join(""));
+    text_a.push_str(&bank_row("01/15/2024", "A Only One", "7.00", ""));
+    text_a.push_str(&bank_row("01/16/2024", "A Only Two", "", "8.00"));
+    let path_a = write_csv_in(&dir_a, "export_a.csv", &text_a);
+
+    let mut text_b = String::from(BANK_HEADER);
+    text_b.push_str(&shared_rows().join(""));
+    text_b.push_str(&bank_row("01/17/2024", "B Only One", "9.00", ""));
+    text_b.push_str("9/3/2024,B Only Two,,.07,Posted\n");
+    let path_b = write_csv_in(&dir_b, "export_b.csv", &text_b);
+
+    // Order 1: A then B.
+    let mut acc1 = open_empty_account("overlap1");
+    let report1 = acc1.import_csv_files(&[path_a.clone(), path_b.clone()], &ImportOptions::default());
+    assert_eq!(report1.totals.files_ok, 2);
+    assert_eq!(report1.totals.imported, 10); // all unique rows
+    assert_eq!(report1.totals.already_known, 6); // the shared rows, once
+    assert_eq!(report1.totals.row_errors, 0);
+    assert_eq!(report1.totals.skipped_by_status, 0);
+    // Re-importing export B: everything in it is now already known.
+    let report1b = acc1.import_csv_files(std::slice::from_ref(&path_b), &ImportOptions::default());
+    assert_eq!(report1b.totals.already_known, 8); // 6 shared + 2 B-unique now known
+    assert_eq!(report1b.totals.imported, 0);
+    acc1.save().expect("save");
+    let json1 = std::fs::read(acc1.get_path()).expect("read account json");
+
+    // Order 2: B then A, into a fresh account.
+    let mut acc2 = open_empty_account("overlap2");
+    let report2 = acc2.import_csv_files(&[path_b.clone(), path_a.clone()], &ImportOptions::default());
+    assert_eq!(report2.totals.imported, 10);
+    assert_eq!(report2.totals.already_known, 6);
+    acc2.save().expect("save");
+    let json2 = std::fs::read(acc2.get_path()).expect("read account json");
+
+    // Same final state regardless of order.
+    assert_eq!(json1, json2);
+    assert_eq!(acc1.pending_ids(), acc2.pending_ids());
+    // Pending queue oldest-first by (date, id) and validation-clean.
+    assert_clean(&acc1);
+    // Pending queue oldest-first by (date, id): dates never decrease.
+    let ids = acc1.pending_ids().to_vec();
+    assert_eq!(ids.len(), 10);
+    let dates: Vec<String> = ids
+        .iter()
+        .map(|id| acc1.get_transaction(id).expect("exists").date().to_string())
+        .collect();
+    let mut sorted_dates = dates.clone();
+    sorted_dates.sort();
+    assert_eq!(dates, sorted_dates);
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn failed_file_changes_nothing_and_others_continue() {
+    let dir = std::env::temp_dir().join(format!(
+        "money_man_phase6b_failed_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mut acc = open_empty_account("failed");
+
+    let missing = dir.join("does_not_exist.csv");
+    let junk = write_csv_in(&dir, "junk.csv", "Foo,Bar\n1,2\n");
+    let good = fixture("bank_layout_b.csv");
+
+    let report = acc.import_csv_files(&[missing, junk, good], &ImportOptions::default());
+    assert_eq!(report.totals.files_failed, 2);
+    assert_eq!(report.totals.files_ok, 1);
+    // The good file still imported fully.
+    assert_eq!(report.totals.imported, 4);
+    assert_eq!(acc.pending_ids().len(), 4);
+    assert_clean(&acc);
+    // Failure records carry the file names and readable errors.
+    let failed: Vec<&str> = report
+        .files
+        .iter()
+        .filter(|f| f.result.is_err())
+        .map(|f| f.file_name.as_str())
+        .collect();
+    assert_eq!(failed, vec!["does_not_exist.csv", "junk.csv"]);
+    for f in &report.files {
+        if let Err(e) = &f.result {
+            assert!(!e.to_string().is_empty());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_csv_files_and_save_saves_only_when_something_was_imported() {
+    let dir = std::env::temp_dir().join(format!(
+        "money_man_phase6b_save_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mut acc = open_empty_account("save");
+
+    let good = fixture("bank_layout_b.csv");
+    acc.import_csv(&good).expect("first import");
+    let bytes_before = std::fs::read(acc.get_path()).expect("read account");
+
+    // Re-importing everything: 0 new rows -> no save, file untouched.
+    let report = acc
+        .import_csv_files_and_save(std::slice::from_ref(&good), &ImportOptions::default())
+        .expect("re-import");
+    assert_eq!(report.totals.imported, 0);
+    assert_eq!(report.totals.already_known, 4);
+    let bytes_after = std::fs::read(acc.get_path()).expect("read account");
+    assert_eq!(bytes_before, bytes_after);
+
+    // One new row -> exactly one save, file updated.
+    let fresh = write_csv_in(&dir, "fresh.csv", &format!("{BANK_HEADER}{}", bank_row("02/01/2024", "Brand New", "3.00", "")));
+    let report2 = acc
+        .import_csv_files_and_save(&[fresh], &ImportOptions::default())
+        .expect("fresh import");
+    assert_eq!(report2.totals.imported, 1);
+    let bytes_final = std::fs::read(acc.get_path()).expect("read account");
+    assert_ne!(bytes_before, bytes_final);
+    assert_eq!(acc.pending_ids().len(), 5);
+    assert_clean(&acc);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -484,6 +484,89 @@ impl Account {
         Ok(report)
     }
 
+    /// Imports every file in `paths` (Phase 6b), processing them in file-name
+    /// order. Each file is independent and atomic: a file that cannot be
+    /// opened or recognized changes nothing and is recorded as failed while
+    /// the remaining files proceed. Overlapping exports are idempotent —
+    /// fingerprint ids make re-imports "already known" — so any processing
+    /// order converges to the same final state. Does NOT save; see
+    /// [`Self::import_csv_files_and_save`].
+    pub fn import_csv_files(
+        &mut self,
+        paths: &[path::PathBuf],
+        options: &import::ImportOptions,
+    ) -> import::MultiImportReport {
+        // Deterministic processing order: by file name (stable for ties).
+        let mut ordered: Vec<(String, &path::PathBuf)> = paths
+            .iter()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
+                (name, p)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut files = Vec::with_capacity(ordered.len());
+        for (file_name, path) in ordered {
+            let parsed = match import::parse_bank_csv_path_with_options(path, options) {
+                Ok(parsed) => parsed,
+                // Open/recognize failure: nothing changes for this file.
+                Err(e) => {
+                    files.push(import::FileImportResult {
+                        file_name,
+                        format: None,
+                        result: Err(e),
+                    });
+                    continue;
+                }
+            };
+            let format = parsed.format;
+            let report = self.import_parsed_csv(&parsed);
+            files.push(import::FileImportResult {
+                file_name,
+                format,
+                result: Ok(report),
+            });
+        }
+
+        let mut totals = import::ImportTotals::default();
+        for file in &files {
+            match &file.result {
+                Ok(report) => {
+                    totals.files_ok += 1;
+                    totals.rows_read += report.rows_read;
+                    totals.imported += report.imported;
+                    totals.already_known += report.already_known;
+                    totals.skipped_by_status += report.skipped_by_status;
+                    totals.row_errors += report.row_errors.len();
+                }
+                Err(_) => totals.files_failed += 1,
+            }
+        }
+
+        import::MultiImportReport { files, totals }
+    }
+
+    /// [`Self::import_csv_files`] followed by a single save at the end — but
+    /// only if at least one transaction was imported. If the save fails the
+    /// error is returned (the in-memory import has already been applied; the
+    /// caller may retry the save). The atomic write guarantees the previous
+    /// file is left untouched on failure.
+    pub fn import_csv_files_and_save(
+        &mut self,
+        paths: &[path::PathBuf],
+        options: &import::ImportOptions,
+    ) -> Result<import::MultiImportReport, Box<dyn error::Error>> {
+        let report = self.import_csv_files(paths, options);
+        if report.totals.imported > 0 {
+            self.save()?;
+        }
+        Ok(report)
+    }
+
     /// Shared classify-and-insert logic for the two import entry points.
     fn import_parsed_csv(&mut self, parsed: &import::ParsedCsv) -> ImportReport {
         let mut report = ImportReport {

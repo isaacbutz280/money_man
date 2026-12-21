@@ -542,6 +542,42 @@ pub struct ImportReport {
     pub row_errors: Vec<RowError>,
 }
 
+/// Outcome of importing one file within a multi-file import (Phase 6b).
+/// `format` is the detected layout (`None` when the file could not be
+/// recognized or opened); `result` carries either the per-file
+/// [`ImportReport`] or the top-level [`ImportError`].
+#[derive(Debug)]
+pub struct FileImportResult {
+    /// The file name (last path component, or the full path when there is
+    /// none) as used for ordering and reporting.
+    pub file_name: String,
+    pub format: Option<CsvFormat>,
+    pub result: Result<ImportReport, ImportError>,
+}
+
+/// Totals across all files of a multi-file import (Phase 6b). `row_errors`
+/// is the sum of the per-file [`ImportReport::row_errors`] counts.
+#[derive(Debug, Clone, Default)]
+pub struct ImportTotals {
+    pub files_ok: usize,
+    pub files_failed: usize,
+    pub rows_read: usize,
+    pub imported: usize,
+    pub already_known: usize,
+    pub skipped_by_status: usize,
+    pub row_errors: usize,
+}
+
+/// Outcome of importing several export files (Phase 6b). Files are processed
+/// in file-name order; each file is independent — a file that cannot be
+/// opened or recognized changes nothing and does not stop the others.
+#[derive(Debug)]
+pub struct MultiImportReport {
+    /// One entry per input file, in processing order.
+    pub files: Vec<FileImportResult>,
+    pub totals: ImportTotals,
+}
+
 /// Path-based wrapper: opens `path` and parses it with default
 /// [`ImportOptions`]. Only a genuinely unreadable file or an unrecognized
 /// header produces [`ImportError`]; row problems are returned in
