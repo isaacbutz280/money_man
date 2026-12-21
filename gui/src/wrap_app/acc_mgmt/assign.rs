@@ -190,6 +190,9 @@ impl Assign {
             });
 
             // ---- envelope grid ----
+            // The clicked id is collected and toggled after the loop so the
+            // grid borrow and `AssignModel::toggle` never overlap.
+            let mut toggled: Option<String> = None;
             ui.horizontal_wrapped(|ui| {
                 for row in self.model.envelopes.iter_mut() {
                     let mut label = row.name.clone();
@@ -209,9 +212,7 @@ impl Assign {
                         )
                         .clicked()
                     {
-                        // Flip directly: `self.model.toggle` would conflict
-                        // with the active mutable borrow of the grid.
-                        row.selected = !row.selected;
+                        toggled = Some(row.id.clone());
                     }
                     // Per-row inputs for the selected row.
                     if row.selected {
@@ -233,6 +234,9 @@ impl Assign {
                     }
                 }
             });
+            if let Some(id) = toggled {
+                self.model.toggle(&id);
+            }
 
             ui.separator();
 
@@ -365,7 +369,16 @@ impl Assign {
 
                 ui.separator();
 
-                if ui.button("Clear selection").clicked() {
+                let has_selection = !self.model.selected_ids().is_empty();
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Clear selection"))
+                    .on_hover_text(if has_selection {
+                        "Deselect all envelopes (weights and amounts are kept)"
+                    } else {
+                        "Nothing is selected"
+                    })
+                    .clicked()
+                {
                     self.model.clear_selection();
                 }
             });

@@ -31,7 +31,9 @@ fn main() {
         .init();
 
     if let Err(e) = eframe::run_native("Money Man", options, Box::new(|cc| Ok(gui::start(cc)))) {
-        eprintln!("Money Man failed to start: {}", e);
+        // The GUI never started, so the status bar is unavailable; stderr via
+        // the already-initialized env_logger is the only channel.
+        log::error!("Money Man failed to start: {e}");
         std::process::exit(1);
     }
 }

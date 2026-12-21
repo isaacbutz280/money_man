@@ -4,8 +4,7 @@ use eframe::egui;
 
 // submod definitions
 mod assign;
-// Pure assign model (Phase 6a step 3); wired into the Assign screen in step 4.
-#[allow(dead_code)]
+// Pure assign model (Phase 6a step 3), used by the Assign screen (step 4).
 mod assign_model;
 mod home;
 mod vope_mgr;
@@ -39,8 +38,8 @@ impl Content for AccMgmt {
         // Bottom status bar (Phase 6a): save/import outcomes land here.
         session.status.draw(ctx);
 
-        // Left side AccDisp menu
-        self.sidepanel_left(ctx, frame);
+        // Left side AccDisp menu + undo section
+        self.sidepanel_left(ctx, frame, session);
 
         // Right Side Portfolio display
         self.sidepanel_right(ctx, frame);
@@ -66,7 +65,12 @@ impl AccMgmt {
         }
     }
 
-    fn sidepanel_left(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn sidepanel_left(
+        &mut self,
+        ctx: &egui::Context,
+        _frame: &mut eframe::Frame,
+        session: &mut super::Session,
+    ) {
         egui::SidePanel::left("sidepanel_left")
             .resizable(false)
             .show(ctx, |ui| {
@@ -87,7 +91,56 @@ impl AccMgmt {
                 self.indx = new_ind;
 
                 ui.separator();
+
+                // Undo section (Phase 6a step 5), visible on every screen.
+                self.undo_section(ui, session);
             });
+    }
+
+    /// Shows a summary of the last operation and undoes it. Every screen
+    /// re-reads from the account on each frame, so after an undo the pending
+    /// queue, the assign grid and the portfolio display all resync
+    /// automatically (the assign model re-syncs its envelope grid every frame
+    /// via `AssignModel::sync_envelopes`).
+    fn undo_section(&mut self, ui: &mut egui::Ui, session: &mut super::Session) {
+        ui.heading("Undo");
+
+        let Some(summary) = self.acc.peek_undo() else {
+            ui.label("Nothing to undo.");
+            return;
+        };
+
+        // Truncate the description to 40 chars; the full text is the tooltip.
+        const MAX_DESC_CHARS: usize = 40;
+        let char_count = summary.description.chars().count();
+        let short: String = summary.description.chars().take(MAX_DESC_CHARS).collect();
+        let label = if char_count > MAX_DESC_CHARS {
+            format!("{short}…")
+        } else {
+            short
+        };
+        ui.label(&label).on_hover_text(&summary.description);
+
+        let kind_label = match summary.kind {
+            app::undo::UndoKind::Assignment => "assignment",
+            app::undo::UndoKind::Transfer => "transfer",
+            app::undo::UndoKind::Adjustment => "balance adjustment",
+        };
+        ui.small(format!("{kind_label} · {}", summary.date));
+        if let Some(by) = &summary.performed_by {
+            ui.small(format!("by {by}"));
+        }
+
+        if ui.button("Undo last").clicked() {
+            match self.acc.undo_last() {
+                Ok(_) => {
+                    session
+                        .status
+                        .set_info(format!("Undone: {}", summary.description));
+                }
+                Err(e) => session.status.set_error(format!("Undo failed: {e}")),
+            }
+        }
     }
 
     fn sidepanel_right(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
