@@ -92,6 +92,19 @@ impl AccMgmt {
 
                 ui.separator();
 
+                // Retry-save button (Phase 6a step 1): shown while the last
+                // save attempt failed; hidden again once a save succeeds.
+                if session.needs_retry {
+                    if ui
+                        .button("Retry save")
+                        .on_hover_text("Try saving the account again")
+                        .clicked()
+                    {
+                        session.save_account(&mut self.acc);
+                    }
+                    ui.separator();
+                }
+
                 // Undo section (Phase 6a step 5), visible on every screen.
                 self.undo_section(ui, session);
             });
