@@ -26,7 +26,13 @@ impl super::AccDisp for Home {
                     .map(|d| (d.name.as_str(), d.budget.as_f64()))
                     .collect::<Vec<(&str, f64)>>();
 
-                columns[1].add(piechart::PieChart::new(&t));
+                // No budgets (or no envelopes) means the pie chart would be
+                // meaningless; say so instead of dividing by zero.
+                if piechart::wedge_angles(&t).is_some() {
+                    columns[1].add(piechart::PieChart::new(&t));
+                } else {
+                    columns[1].label("No budget set");
+                }
             });
         });
 

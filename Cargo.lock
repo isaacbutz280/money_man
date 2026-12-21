@@ -1745,6 +1745,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "app",
+ "chrono",
  "directories",
  "eframe",
  "egui_plot",
@@ -1752,6 +1753,7 @@ dependencies = [
  "log",
  "native-dialog",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -12,6 +12,10 @@ edition = "2021"
 [dependencies]
 eframe = "0.28" # Gives us egui, epi and web+native backends
 serde = { version = "1", features = ["derive"], optional = true }
+# `prefs.rs` stores its two simple fields via `serde_json::Value` directly;
+# the optional `serde` derive feature stays off (it gates WrapApp's derives).
+serde_json = "1"
+chrono = "0.4"
 app   = { path = "../app" }
 directories = "5.0.1"
 native-dialog = "0.6.4"
