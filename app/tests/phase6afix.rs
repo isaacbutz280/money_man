@@ -53,7 +53,7 @@ fn parse_accepts_sub_dollar_amounts() {
     assert_eq!(Money::parse("$.99").unwrap(), Money::from_minor_units(99));
     // Mirrors the existing leniency for "$-5.00" / "-$1.99".
     assert_eq!(Money::parse("-$.99").unwrap(), Money::from_minor_units(-99));
-    assert_eq!(Money::parse("-$..99").is_err(), true);
+    assert!(Money::parse("-$..99").is_err());
     // Identical to their zero-padded twins.
     assert_eq!(Money::parse(".11").unwrap(), Money::parse("0.11").unwrap());
     assert_eq!(Money::parse("-.50").unwrap(), Money::parse("-0.50").unwrap());
@@ -129,7 +129,9 @@ fn legacy_decimal_str_accepts_missing_leading_zero() {
 #[test]
 fn csv_import_accepts_sub_dollar_amounts() {
     let mut acc = open_empty_account("import");
-    let report = acc.import_csv_reader(Cursor::new(SUB_DOLLAR_CSV));
+    let report = acc
+        .import_csv_reader(Cursor::new(SUB_DOLLAR_CSV))
+        .expect("import");
     assert_eq!(
         report.row_errors,
         Vec::<app::import::RowError>::new(),
@@ -163,10 +165,13 @@ fn sub_dollar_row_fingerprint_matches_padded_twin() {
     let mut acc = open_empty_account("twin");
     acc.import_csv_reader(Cursor::new(
         "Date,Description,Amount\n01/15/2024,Interest payment,.11\n",
-    ));
-    let report2 = acc.import_csv_reader(Cursor::new(
-        "Date,Description,Amount\n01/15/2024,Interest payment,0.11\n",
-    ));
+    ))
+    .expect("import");
+    let report2 = acc
+        .import_csv_reader(Cursor::new(
+            "Date,Description,Amount\n01/15/2024,Interest payment,0.11\n",
+        ))
+        .expect("re-import");
     assert_eq!(report2.imported, 0);
     assert_eq!(report2.already_known, 1);
     assert_eq!(acc.pending_ids().len(), 1);

@@ -1,0 +1,5 @@
+Account Number,Post Date,Check,Description,Debit,Credit,Status,Classification
+1234567890,01/15/2024,1001,Groceries Store Purchase,85.25,,Posted,GROCERY
+1234567890,01/16/2024,,Employer Payroll Deposit,,1422.51,Posted,PAYROLL
+1234567890,01/17/2024,,Interest Payment,,.11,Posted,INTEREST
+1234567890,9/2/2024,,Online Store Purchase,19.99,,Posted,RETAIL

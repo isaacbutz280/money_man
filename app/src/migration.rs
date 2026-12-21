@@ -1627,6 +1627,8 @@ pub struct CsvCheck {
     /// archived data covers but were not matched to an existing record (e.g.
     /// a description the fingerprint treats as different).
     pub possibly_missed: usize,
+    /// Data rows skipped by the Status filter (Phase 6b); not errors.
+    pub skipped_by_status: usize,
 }
 
 /// Dry-run: classify every row of `csv_path` against `account` without
@@ -1642,8 +1644,9 @@ pub fn check_csv_dry_run(
     let newest_known = port.view_transactions().values().map(|t| t.date()).max();
 
     let mut result = CsvCheck {
-        rows_read: parsed.rows.len() + parsed.errors.len(),
+        rows_read: parsed.rows.len() + parsed.errors.len() + parsed.skipped_by_status,
         row_errors: parsed.errors.len(),
+        skipped_by_status: parsed.skipped_by_status,
         ..Default::default()
     };
     let mut seen_in_file: HashSet<String> = HashSet::new();

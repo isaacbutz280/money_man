@@ -460,11 +460,15 @@ impl Account {
     }
 
     /// Reader-based variant of [`Self::import_csv`] (tests and callers that
-    /// already hold the bytes). Top-level infallible: row problems are
+    /// already hold the bytes). Top-level failures (unreadable/empty input,
+    /// unrecognized header) are [`import::ImportError`]; row problems are
     /// reported in [`ImportReport::row_errors`].
-    pub fn import_csv_reader<R: std::io::Read>(&mut self, reader: R) -> ImportReport {
-        let parsed = import::parse_bank_csv(reader);
-        self.import_parsed_csv(&parsed)
+    pub fn import_csv_reader<R: std::io::Read>(
+        &mut self,
+        reader: R,
+    ) -> Result<ImportReport, import::ImportError> {
+        let parsed = import::parse_csv_auto(reader, &import::ImportOptions::default())?;
+        Ok(self.import_parsed_csv(&parsed))
     }
 
     /// Imports a CSV and saves once. If the save fails the error is returned
@@ -483,7 +487,8 @@ impl Account {
     /// Shared classify-and-insert logic for the two import entry points.
     fn import_parsed_csv(&mut self, parsed: &import::ParsedCsv) -> ImportReport {
         let mut report = ImportReport {
-            rows_read: parsed.rows.len() + parsed.errors.len(),
+            rows_read: parsed.rows.len() + parsed.errors.len() + parsed.skipped_by_status,
+            skipped_by_status: parsed.skipped_by_status,
             row_errors: parsed.errors.clone(),
             ..Default::default()
         };

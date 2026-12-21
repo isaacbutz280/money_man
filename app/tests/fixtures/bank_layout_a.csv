@@ -1,0 +1,11 @@
+Account Number,Post Date,Check,Description,Debit,Credit,Status,Balance,Classification
+1234567890,01/15/2024,1001,Groceries Store Purchase,85.25,,Posted,1000.00,GROCERY
+1234567890,01/16/2024,,Employer Payroll Deposit,,1422.51,Posted,2422.51,PAYROLL
+1234567890,01/17/2024,,Interest Payment,,.11,Posted,2422.62,INTEREST
+1234567890,01/18/2024,1002,Home Improvement Store Purchase,"1,234.56",,Posted,1188.06,HOME
+1234567890,9/2/2024,,Online Store Purchase,19.99,,Posted,1168.07,RETAIL
+1234567890,9/3/2024,1003,Restaurant Purchase,32.50,,Pending,1135.57,DINING
+1234567890,9/4/2024,,ATM Withdrawal,,,Posted,1135.57,CASH
+1234567890,9/5/2024,,Mixed Up Transfer,50.00,25.00,Posted,1085.57,TRANSFER
+1234567890,9/6/2024,,Coffee Shop,-.50,,Posted,1085.07,RETAIL
+1234567890,9/7/2024,,Placeholder Charge,-,,,1085.07,FEES
