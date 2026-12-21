@@ -30,22 +30,40 @@ Begin by navigating to the 'Vope Mgr' tab. Adding the '+' button allows new enve
 
 ## Categorize!
 
-Categorize your transactions by clicking 'start' under the 'Assign' tab. You will be prompted to select a '.csv' file containing all transactions to be categorized (see [Transactions CSV format](#transactions-csv-format) for details). The details will appear at the top of the page, and a cateogry to assign the transaction can be selected. Click the '->' button to categorize the transaction! You can see the envelope 'Actual' value be adjusted on the right side.
+Categorize your transactions by clicking 'start' under the 'Assign' tab. You will be prompted to select one or more '.csv' files containing transactions to be categorized (see [Transactions CSV format](#transactions-csv-format) for details). The details will appear at the top of the page, and a cateogry to assign the transaction can be selected. Click the '->' button to categorize the transaction! You can see the envelope 'Actual' value be adjusted on the right side.
 
 ## Additional information
 
 ### Transactions CSV format
 
-For Money Man to properly parse the '.csv' file provided, it must be of format
+Money Man reads the bank's raw export files directly — no pre-processing
+script needed. Two layouts are recognized automatically from the header row
+(columns are found by name, in any order):
+
+**Simple format** — `Date,Description,Amount`:
 
 | Date       | Description                               | Amount |
 | -----------|-------------------------------------------|--------|
 | MM/DD/YYYY | Text that doesn't contain a `\|` character | float  |
-| ...        | ...                                       | ...    |
-| ...        | ...                                       | ...    |
 
+**Bank export format** — any header containing at least `Post Date`,
+`Description`, `Debit` and `Credit`. Other columns (e.g. `Account Number`,
+`Check`, `Balance`, `Status`, `Classification`) are ignored:
 
-The float value must:
-* Be negative if money was spent (i.e buying ice cream)
-* Be positive if money was earned (i.e paycheck hit!)
-* NOT contain dollar signs
+| Post Date  | Description      | Debit | Credit | Status |
+| ---------- | ---------------- | ----- | ------ | ------ |
+| MM/DD/YYYY | Text description | 12.34 |        | Posted |
+
+* Debit = money spent (stored as a negative amount); Credit = money earned
+  (positive). Each row must set exactly one of the two.
+* If a `Status` column exists, rows whose status is `pending` (any case)
+  are skipped and counted — they are never imported.
+* Amounts are parsed leniently: optional `$`, thousands separators and a
+  missing leading zero (`.50`) are accepted.
+* CRLF line endings and a UTF-8 BOM are tolerated.
+* You can import several files at once (the file picker is multi-select).
+  Every row is identified by a fingerprint of date + description + amount,
+  so overlapping exports are safe: already-known rows are counted, not
+  duplicated, and the final result is the same in any file order.
+* Bad rows (invalid date/amount, empty description, wrong column count) are
+  reported individually and never abort the rest of the file.
