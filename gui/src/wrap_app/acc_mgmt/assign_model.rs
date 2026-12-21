@@ -362,6 +362,32 @@ mod tests {
     }
 
     #[test]
+    fn amounts_mode_handles_sub_dollar_without_leading_zero() {
+        // Phase 6a-fix: a typed ".50" (Money::parse) reaches the model and
+        // participates in totals/remainder/spec building like "0.50".
+        let mut model = two_envelopes();
+        model.mode = AssignMode::Amounts;
+        model.toggle("groceries");
+        model.envelopes[0].amount = Money::parse(".50").unwrap_or(Money::ZERO);
+        model.toggle("gas");
+        model.envelopes[1].amount = Money::parse("-0.50").unwrap_or(Money::ZERO);
+        assert_eq!(
+            model.envelopes[0].amount,
+            Money::from_minor_units(50),
+            "Money::parse('.50') must yield 50 minor units"
+        );
+        assert_eq!(model.entered_total(), Some(Money::ZERO));
+        assert_eq!(model.remaining(Money::ZERO), Some(Money::ZERO));
+        match model.build_spec() {
+            AssignSpec::Amounts(entries) => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].1, Money::from_minor_units(50));
+            }
+            other => panic!("expected Amounts spec, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn entered_total_overflow_returns_none() {
         let mut model = two_envelopes();
         model.mode = AssignMode::Amounts;

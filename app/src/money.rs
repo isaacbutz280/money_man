@@ -106,13 +106,16 @@ impl Money {
     /// Builds a `Money` from a strict decimal string.
     ///
     /// Accepted grammar (after trimming, and after removing `,` and spaces):
-    /// optional sign, optional single `$` (before or after the sign), decimal
-    /// digits, optional `.` followed by one or two digits. Examples:
+    /// optional sign, optional single `$` (before or after the sign), then
+    /// either digits or NOTHING before the decimal point — provided the
+    /// decimal point is followed by one or two digits. Examples:
     /// `"12.34"` -> 1234, `"-12.34"` -> -1234, `"0.01"` -> 1, `"100"` ->
-    /// 10000, `"$-5.00"` -> -500, `"- $1,234.56"` -> -123456.
+    /// 10000, `"$-5.00"` -> -500, `"- $1,234.56"` -> -123456, `".5"` -> 50,
+    /// `"-.11"` -> -11, `"+.07"` -> 7, `"$.99"` -> 99, `"-$.99"` -> -99.
     ///
-    /// Rejected (never coerced): empty input, more than two decimals, missing
-    /// digits (`.5`, `$`, `+`), exponents, multiple signs, other symbols.
+    /// Rejected (never coerced): empty input, more than two decimals, a
+    /// decimal point with no digits after it (`"."`, `"1."`), exponents,
+    /// multiple signs, other symbols.
     pub fn parse(input: &str) -> MoneyResult<Money> {
         let cleaned = clean_amount(input);
         if cleaned.is_empty() {
@@ -179,13 +182,21 @@ impl Money {
             }
             None => (rest, None),
         };
-        if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        // An empty whole part is allowed ONLY when a valid fraction follows
+        // (".5", "-.11", "$.99"): "." with no digits was already rejected by
+        // the fraction check above, and a bare sign/symbol never reaches here.
+        if !whole.bytes().all(|b| b.is_ascii_digit()) {
             return Err(MoneyError::Invalid(cleaned));
         }
 
-        let whole_i: i64 = whole
-            .parse()
-            .map_err(|_| MoneyError::Overflow(cleaned.clone()))?;
+        let whole_i: i64 = if whole.is_empty() {
+            // ".5"-style input carries no integer digits.
+            0
+        } else {
+            whole
+                .parse()
+                .map_err(|_| MoneyError::Overflow(cleaned.clone()))?
+        };
         let frac_cents: i64 = match frac {
             Some(fr) => {
                 // Pad to two digits so "7.5" means 750 cents, not 75.
@@ -250,16 +261,21 @@ impl Money {
             Some((w, f)) => (w, f),
             None => (rest, ""),
         };
-        if whole.is_empty()
-            || !whole.bytes().all(|b| b.is_ascii_digit())
+        // Phase 6a-fix: an empty whole part is accepted when a fraction
+        // follows (".5" -> 50), mirroring [`Money::parse`].
+        if (!whole.is_empty() && !whole.bytes().all(|b| b.is_ascii_digit()))
             || !frac.bytes().all(|b| b.is_ascii_digit())
             || (whole.is_empty() && frac.is_empty())
         {
             return Err(MoneyError::Invalid(input.to_string()));
         }
-        let whole_i: i128 = whole
-            .parse()
-            .map_err(|_| MoneyError::Overflow(input.to_string()))?;
+        let whole_i: i128 = if whole.is_empty() {
+            0
+        } else {
+            whole
+                .parse()
+                .map_err(|_| MoneyError::Overflow(input.to_string()))?
+        };
         // Two decimal digits (padded, so "1.5" means 150 cents), then round
         // on the remainder (first extra digit >= 5 rounds the magnitude up).
         let frac2 = if frac.len() >= 2 { &frac[..2] } else { frac };
@@ -472,7 +488,9 @@ mod tests {
             Money::parse("12.345"),
             Err(MoneyError::TooManyDecimals(_))
         ));
-        assert!(matches!(Money::parse(".5"), Err(MoneyError::Invalid(_))));
+        // Phase 6a-fix: ".5" moved out of the rejection list into the
+        // acceptance list (50 minor units); see
+        // parse_accepts_missing_leading_zero below.
         assert!(matches!(Money::parse("--5"), Err(MoneyError::Invalid(_))));
         assert!(matches!(Money::parse("1e3"), Err(MoneyError::Invalid(_))));
         assert!(matches!(Money::parse("12."), Err(MoneyError::Invalid(_))));
@@ -480,6 +498,21 @@ mod tests {
             Money::parse("99999999999999999999.00"),
             Err(MoneyError::Overflow(_))
         ));
+    }
+
+    #[test]
+    fn parse_accepts_missing_leading_zero() {
+        // Phase 6a-fix: bank amounts under one dollar written without a
+        // leading zero (interest, micro-deposits) must parse.
+        assert_eq!(Money::parse(".5").unwrap(), Money::from_minor_units(50));
+        assert_eq!(Money::parse(".50").unwrap(), Money::from_minor_units(50));
+        assert_eq!(Money::parse("-.11").unwrap(), Money::from_minor_units(-11));
+        assert_eq!(Money::parse("+.07").unwrap(), Money::from_minor_units(7));
+        assert_eq!(Money::parse("$.99").unwrap(), Money::from_minor_units(99));
+        assert_eq!(Money::parse("-$.99").unwrap(), Money::from_minor_units(-99));
+        // Identical to their zero-padded twins.
+        assert_eq!(Money::parse(".11").unwrap(), Money::parse("0.11").unwrap());
+        assert_eq!(Money::parse("-.50").unwrap(), Money::parse("-0.50").unwrap());
     }
 
     #[test]

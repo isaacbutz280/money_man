@@ -422,11 +422,14 @@ fn money_parse_never_coerces_invalid_input() {
     // could destroy real money silently. v2 rejects instead — there is no silent
     // coercion anywhere in the Money API.
     for bad in [
-        "", "   ", "$", "+", "-", "abc", "12.345", ".5", "12.", "--5", "++5", "$$", "1e3",
+        "", "   ", "$", "+", "-", "abc", "12.345", "12.", "--5", "++5", "$$", "1e3",
         "0x10",
         // NOTE: "12,34" and "1,23.4" are intentionally NOT rejected: commas
         // are stripped as separators without grouping validation (documented
         // legacy leniency, pinned in the grammar test). That is not coercion.
+        // NOTE (Phase 6a-fix): ".5" moved OUT of this list — amounts under a
+        // dollar without a leading zero are now accepted (see below); that is
+        // a deliberate grammar change, not a weakening of rejection.
     ] {
         let res = Money::parse(bad);
         assert!(res.is_err(), "must reject {:?}", bad);
@@ -450,6 +453,9 @@ fn money_parse_never_coerces_invalid_input() {
         Err(MoneyError::Overflow(_))
     ));
     assert!(matches!(Money::parse("abc"), Err(MoneyError::Invalid(_))));
+    // Phase 6a-fix: ".5" is now accepted (50 minor units), identical to "0.5".
+    assert_eq!(Money::parse(".5").unwrap(), m(50));
+    assert_eq!(Money::parse(".5").unwrap(), Money::parse("0.5").unwrap());
 }
 
 #[test]
