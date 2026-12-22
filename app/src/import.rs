@@ -571,7 +571,7 @@ pub struct ImportTotals {
 /// Outcome of importing several export files (Phase 6b). Files are processed
 /// in file-name order; each file is independent — a file that cannot be
 /// opened or recognized changes nothing and does not stop the others.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct MultiImportReport {
     /// One entry per input file, in processing order.
     pub files: Vec<FileImportResult>,

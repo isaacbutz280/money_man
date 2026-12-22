@@ -88,6 +88,14 @@ pub fn row_error_lines(files: &[FileImportResult]) -> Vec<String> {
     lines
 }
 
+/// Phase 6c: true when a multi-file import brought in at least one new
+/// transaction and the account therefore needs saving. Pure so the GUI's
+/// import path and this rule are unit-testable; `import_csv_files` itself
+/// never saves.
+pub fn needs_save(report: &app::import::MultiImportReport) -> bool {
+    report.totals.imported > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +212,26 @@ mod tests {
                 "a.csv: line 4: empty description".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn needs_save_only_when_something_was_imported() {
+        let mut report = app::import::MultiImportReport::default();
+        assert!(!needs_save(&report), "nothing imported -> no save");
+
+        // All-known re-import: rows read but nothing new -> no save.
+        report.totals.rows_read = 5;
+        report.totals.already_known = 5;
+        assert!(!needs_save(&report));
+
+        // One new row -> save.
+        report.totals.imported = 1;
+        assert!(needs_save(&report));
+
+        // Failed files alone never trigger a save.
+        let mut failed = app::import::MultiImportReport::default();
+        failed.files.push(failed_file("junk.csv"));
+        failed.totals.files_failed = 1;
+        assert!(!needs_save(&failed));
     }
 }

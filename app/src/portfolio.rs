@@ -42,6 +42,7 @@ use crate::{
     undo::{self, UndoError},
     vope,
 };
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,6 +80,44 @@ fn current_note(tx: &transaction::Transaction) -> Option<String> {
         transaction::Transaction::Bank(b) => b.note.clone(),
         transaction::Transaction::EnvelopeTransfer(t) => t.note.clone(),
         transaction::Transaction::BalanceAdjustment(t) => t.note.clone(),
+    }
+}
+
+/// Intermediate per-record data while building a [`HistoryRow`] (Phase
+/// 6c); owned so the row can be assembled after the running balance is
+/// updated.
+struct RowSeed {
+    kind: HistoryKind,
+    date: chrono::NaiveDate,
+    description: String,
+    amount: Money,
+    note: Option<String>,
+    actor_id: Option<String>,
+    at: Option<DateTime<Utc>>,
+    split_count: usize,
+    total_amount: Option<Money>,
+    counterparty: Option<String>,
+}
+
+/// Parses an RFC 3339 timestamp into UTC; `None` when absent or not
+/// parseable (history rows then simply carry no `at`).
+fn parse_utc_timestamp(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw?).ok().map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Resolves the `actor` column of a history row (Phase 6c): the user's
+/// display name, else username, else the raw user id; `None` when the
+/// record is unattributed. Unknown user ids fall back to the raw id
+/// (structural validation rejects them on clean files).
+fn resolve_actor(
+    users: Option<&BTreeMap<String, crate::User>>,
+    user_id: Option<&str>,
+) -> Option<String> {
+    let id = user_id?;
+    match users.and_then(|map| map.get(id)) {
+        Some(user) if !user.display_name.is_empty() => Some(user.display_name.clone()),
+        Some(user) if !user.username.is_empty() => Some(user.username.clone()),
+        _ => Some(id.to_string()),
     }
 }
 
@@ -1405,9 +1444,27 @@ impl Portfolio {
     /// last row's `balance_after` equals the envelope's persisted
     /// `actual_amount`. Exact, case-sensitive envelope id lookup. The Ignore
     /// bucket is not an envelope and is not covered.
+    ///
+    /// Phase 6c: rows also carry `note`, `at`, `split_count`,
+    /// `total_amount` and `counterparty`. The `actor` column falls back to
+    /// the raw user id here (display-name and username resolution needs the
+    /// account's user table); use [`crate::Account::envelope_history`] for
+    /// fully resolved rows.
     pub fn envelope_history(
         &self,
         envelope_id: &str,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
+        self.envelope_history_with_users(envelope_id, None)
+    }
+
+    /// Phase 6c: [`Self::envelope_history`] with actor resolution. When
+    /// `users` is given, every row's `actor` is resolved from the record's
+    /// attribution (display name, else username, else the raw user id);
+    /// `None` leaves `actor` unset.
+    pub(crate) fn envelope_history_with_users(
+        &self,
+        envelope_id: &str,
+        users: Option<&BTreeMap<String, crate::User>>,
     ) -> Result<Vec<HistoryRow>, HistoryError> {
         let env = self
             .envelopes
@@ -1422,55 +1479,233 @@ impl Portfolio {
                     envelope_id: envelope_id.to_string(),
                 }
             })?;
-            let (kind, date, description, amount) = match tx {
+            let seed = match tx {
                 transaction::Transaction::Bank(bank) => {
                     let alloc = bank
                         .allocations
                         .get(envelope_id)
-                        .ok_or_else(|| HistoryError::DanglingReference {
-                            transaction_id: id.clone(),
-                            envelope_id: envelope_id.to_string(),
+                        .ok_or_else(|| {
+                            HistoryError::DanglingReference {
+                                transaction_id: id.clone(),
+                                envelope_id: envelope_id.to_string(),
+                            }
                         })?;
-                    (
-                        HistoryKind::Bank,
-                        bank.date,
-                        bank.description.clone(),
-                        alloc.amount,
-                    )
+                    let split_count = bank.allocations.len().max(1);
+                    RowSeed {
+                        kind: HistoryKind::Bank,
+                        date: bank.date,
+                        description: bank.description.clone(),
+                        amount: alloc.amount,
+                        note: bank.note.clone(),
+                        actor_id: alloc.assigned_by.clone(),
+                        at: parse_utc_timestamp(alloc.assigned_at.as_deref()),
+                        split_count,
+                        total_amount: if split_count > 1 {
+                            Some(bank.amount)
+                        } else {
+                            None
+                        },
+                        counterparty: None,
+                    }
                 }
                 transaction::Transaction::EnvelopeTransfer(t) => {
                     // A clean file indexes a transfer only under the
                     // envelopes it touches; `else` is the receiving side.
-                    let amount = if t.from_envelope_id == envelope_id {
-                        t.amount.checked_neg().ok_or(HistoryError::Overflow)?
-                    } else {
-                        t.amount
-                    };
-                    (
-                        HistoryKind::Transfer,
-                        t.date,
-                        t.description.clone(),
+                    let (amount, counterparty_id) =
+                        if t.from_envelope_id == envelope_id {
+                            (
+                                t.amount.checked_neg().ok_or(HistoryError::Overflow)?,
+                                t.to_envelope_id.clone(),
+                            )
+                        } else {
+                            (t.amount, t.from_envelope_id.clone())
+                        };
+                    RowSeed {
+                        kind: HistoryKind::Transfer,
+                        date: t.date,
+                        description: t.description.clone(),
                         amount,
-                    )
+                        note: t.note.clone(),
+                        actor_id: t.performed_by.clone(),
+                        at: parse_utc_timestamp(Some(t.performed_at.as_str())),
+                        split_count: 1,
+                        total_amount: None,
+                        counterparty: Some(self.envelope_display_name(&counterparty_id)),
+                    }
                 }
-                transaction::Transaction::BalanceAdjustment(t) => (
-                    HistoryKind::Adjustment,
-                    t.date,
-                    t.description.clone(),
-                    t.amount,
-                ),
+                transaction::Transaction::BalanceAdjustment(t) => RowSeed {
+                    kind: HistoryKind::Adjustment,
+                    date: t.date,
+                    description: t.description.clone(),
+                    amount: t.amount,
+                    note: t.note.clone(),
+                    actor_id: t.performed_by.clone(),
+                    at: parse_utc_timestamp(Some(t.performed_at.as_str())),
+                    split_count: 1,
+                    total_amount: None,
+                    counterparty: None,
+                },
             };
-            balance = balance.checked_add(&amount).ok_or(HistoryError::Overflow)?;
+            balance = balance.checked_add(&seed.amount).ok_or(HistoryError::Overflow)?;
             rows.push(HistoryRow {
                 transaction_id: id.clone(),
-                kind,
-                date,
-                description,
-                amount,
+                kind: seed.kind,
+                date: seed.date,
+                description: seed.description,
+                amount: seed.amount,
                 balance_after: balance,
+                note: seed.note,
+                actor: resolve_actor(users, seed.actor_id.as_deref()),
+                at: seed.at,
+                split_count: seed.split_count,
+                total_amount: seed.total_amount,
+                counterparty: seed.counterparty,
             });
         }
         Ok(rows)
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 6c: envelope management (add / rename / budget / remove)
+    // ------------------------------------------------------------------
+    //
+    // Every operation validates fully before mutating, so a refusal leaves
+    // the portfolio byte-identical. None of them writes an undo entry; the
+    // public wrappers on `Account` document this as well.
+
+    /// Appends a new envelope at the end of the display order with the
+    /// given (trimmed) name and budget, balance and opening balance zero
+    /// and no transactions. The id is the collision-free slug of the name
+    /// (same rule as migration: `_2`, `_3`, ... on collision, `envelope`
+    /// when the name has no alphanumerics).
+    ///
+    /// Refusals (checked in this order): [`EnvelopeError::EmptyName`],
+    /// [`EnvelopeError::NegativeBudget`],
+    /// [`EnvelopeError::DuplicateName`] (case-insensitive against every
+    /// existing envelope and the Ignore bucket's name).
+    pub(crate) fn add_envelope(
+        &mut self,
+        name: &str,
+        budget: Money,
+    ) -> Result<String, envelope::EnvelopeError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(envelope::EnvelopeError::EmptyName);
+        }
+        if budget.minor_units() < 0 {
+            return Err(envelope::EnvelopeError::NegativeBudget);
+        }
+        if self.name_taken(trimmed, None) {
+            return Err(envelope::EnvelopeError::DuplicateName(trimmed.to_string()));
+        }
+        let mut used: HashSet<String> = self.envelopes.keys().cloned().collect();
+        let id = envelope::unique_slug_id(trimmed, &mut used);
+        self.envelopes
+            .insert(id.clone(), envelope::Envelope::new(trimmed.to_string(), budget));
+        Ok(id)
+    }
+
+    /// Sets an envelope's display name (trimmed). The id never changes, so
+    /// indexes and allocations keep working. Renaming to one's own current
+    /// name in a different case is allowed (the comparison excludes the
+    /// envelope itself); any other case-insensitive collision with another
+    /// envelope or the Ignore bucket's name is refused.
+    pub(crate) fn rename_envelope(
+        &mut self,
+        envelope_id: &str,
+        new_name: &str,
+    ) -> Result<(), envelope::EnvelopeError> {
+        if envelope_id == vope::IGNORE_BUCKET_ID {
+            return Err(envelope::EnvelopeError::CannotModifyIgnore { action: "rename" });
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(envelope::EnvelopeError::EmptyName);
+        }
+        if !self.envelopes.contains_key(envelope_id) {
+            return Err(envelope::EnvelopeError::UnknownEnvelope(
+                envelope_id.to_string(),
+            ));
+        }
+        if self.name_taken(trimmed, Some(envelope_id)) {
+            return Err(envelope::EnvelopeError::DuplicateName(trimmed.to_string()));
+        }
+        if let Some(env) = self.envelopes.get_mut(envelope_id) {
+            env.name = trimmed.to_string();
+        }
+        Ok(())
+    }
+
+    /// Sets an envelope's persisted monthly budget (must be non-negative).
+    pub(crate) fn set_envelope_budget(
+        &mut self,
+        envelope_id: &str,
+        budget: Money,
+    ) -> Result<(), envelope::EnvelopeError> {
+        if envelope_id == vope::IGNORE_BUCKET_ID {
+            return Err(envelope::EnvelopeError::CannotModifyIgnore {
+                action: "set the budget of",
+            });
+        }
+        if budget.minor_units() < 0 {
+            return Err(envelope::EnvelopeError::NegativeBudget);
+        }
+        match self.envelopes.get_mut(envelope_id) {
+            Some(env) => {
+                env.budget = budget;
+                Ok(())
+            }
+            None => Err(envelope::EnvelopeError::UnknownEnvelope(
+                envelope_id.to_string(),
+            )),
+        }
+    }
+
+    /// Deletes an empty envelope: only allowed when its balance is zero
+    /// AND it references no transactions (otherwise
+    /// [`EnvelopeError::NotEmpty`]). The rest of the envelopes keep their
+    /// order. Deleting also clears the ENTIRE undo stack, so no undo entry
+    /// can reference a missing envelope (documented; the GUI warns about
+    /// it in the confirmation dialog).
+    pub(crate) fn remove_envelope(
+        &mut self,
+        envelope_id: &str,
+    ) -> Result<(), envelope::EnvelopeError> {
+        if envelope_id == vope::IGNORE_BUCKET_ID {
+            return Err(envelope::EnvelopeError::CannotModifyIgnore { action: "delete" });
+        }
+        if !self.envelopes.contains_key(envelope_id) {
+            return Err(envelope::EnvelopeError::UnknownEnvelope(
+                envelope_id.to_string(),
+            ));
+        }
+        let env = &self.envelopes[envelope_id];
+        if !env.actual_amount.is_zero() || !env.transaction_ids.is_empty() {
+            return Err(envelope::EnvelopeError::NotEmpty);
+        }
+        self.envelopes.shift_remove(envelope_id);
+        self.undo_stack.clear();
+        Ok(())
+    }
+
+    /// Case-insensitive name availability: true when `name` matches the
+    /// Ignore bucket's name or any envelope's name — except the envelope
+    /// with id `exclude_id` (used by rename, which may keep its own name
+    /// in a different case).
+    fn name_taken(&self, name: &str, exclude_id: Option<&str>) -> bool {
+        self.ignore.name.eq_ignore_ascii_case(name)
+            || self.envelopes.iter().any(|(id, env)| {
+                Some(id.as_str()) != exclude_id && env.name.eq_ignore_ascii_case(name)
+            })
+    }
+
+    /// Display name of an envelope id, falling back to the id itself when
+    /// the envelope is gone (used for transfer counterparties).
+    fn envelope_display_name(&self, envelope_id: &str) -> String {
+        self.envelopes
+            .get(envelope_id)
+            .map(|env| env.name.clone())
+            .unwrap_or_else(|| envelope_id.to_string())
     }
 
     pub fn sort_vope(&mut self) {

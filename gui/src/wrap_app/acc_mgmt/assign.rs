@@ -85,11 +85,13 @@ impl Assign {
         errors
     }
 
-    /// Multi-select CSV import (Phase 6b): opens a multi-file picker and
-    /// imports every selected file through
-    /// [`app::Account::import_csv_files_and_save`] with default options
-    /// (rows whose Status is "pending" are skipped). The account is saved
-    /// once at the end, only if something was imported.
+    /// Multi-select CSV import (Phase 6b, save-guard fix in Phase 6c):
+    /// opens a multi-file picker and imports every selected file through
+    /// [`app::Account::import_csv_files`] with default options (rows whose
+    /// Status is "pending" are skipped). The account is saved through
+    /// [`Session::save_account`] — which owns the dated-backup guard — and
+    /// only when something was actually imported. If the save fails, the
+    /// in-memory import is kept and the sidepanel shows "Retry save".
     fn import_csv(&mut self, acc: &mut Box<app::Account>, session: &mut Session) {
         let paths = match FileDialog::new()
             .add_filter("CSV file", &["csv"])
@@ -106,15 +108,17 @@ impl Assign {
             }
         };
 
-        match acc.import_csv_files_and_save(&paths, &app::import::ImportOptions::default()) {
-            Ok(report) => {
-                for line in import_report::row_error_lines(&report.files) {
-                    log::warn!("CSV row skipped: {line}");
-                }
-                session.status.set_info(import_report::status_line(&report.totals));
-                self.last_import = Some(report);
-            }
-            Err(e) => session.status.set_error(format!("Import failed: {e}")),
+        let report = acc.import_csv_files(&paths, &app::import::ImportOptions::default());
+        for line in import_report::row_error_lines(&report.files) {
+            log::warn!("CSV row skipped: {line}");
+        }
+        session.status.set_info(import_report::status_line(&report.totals));
+        // Save only when something was imported; a failed save keeps the
+        // in-memory import and arms the sidepanel's "Retry save" button.
+        let should_save = import_report::needs_save(&report);
+        self.last_import = Some(report);
+        if should_save {
+            session.save_account(acc);
         }
     }
 

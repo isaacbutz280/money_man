@@ -96,4 +96,27 @@ pub struct HistoryRow {
     /// every row up to and including this one. On validation-clean files the
     /// last row's `balance_after` equals the envelope's `actual_amount`.
     pub balance_after: Money,
+    /// Note stored on the record, or `None` when it carries none
+    /// (Phase 6c).
+    pub note: Option<String>,
+    /// Who acted on the record: the user's display name, else username,
+    /// else the raw user id. `None` when the record is unattributed, or
+    /// when the query was made without access to the account's user table
+    /// (see [`crate::Portfolio::envelope_history`]).
+    pub actor: Option<String>,
+    /// When the action happened: the allocation's `assigned_at` or the
+    /// record's `performed_at`, parsed as UTC. `None` when unknown or not
+    /// parseable as RFC 3339.
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How many envelopes the bank transaction was split across: for bank
+    /// rows the number of allocations on the record (at least 1), for
+    /// transfers and adjustments always 1.
+    pub split_count: usize,
+    /// The full bank amount when `split_count > 1` (the pre-split total);
+    /// `None` for unsplit rows and for every non-bank kind.
+    pub total_amount: Option<Money>,
+    /// For transfer rows: the display NAME of the other envelope (falls
+    /// back to the other envelope's id when it is no longer in the
+    /// account). `None` for every other kind.
+    pub counterparty: Option<String>,
 }

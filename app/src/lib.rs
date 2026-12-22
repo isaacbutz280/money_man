@@ -1082,6 +1082,91 @@ impl Account {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Phase 6c: envelope management and account rename
+    // ------------------------------------------------------------------
+    //
+    // None of these operations writes an undo entry (they are structural
+    // edits, not balance moves); [`Self::remove_envelope`] clears the whole
+    // undo stack instead so no undo entry can reference a missing envelope.
+    // Every operation validates before mutating: on error the account is
+    // byte-identical.
+
+    /// Appends a new envelope (trimmed name, non-negative budget, zero
+    /// balance) at the end of the display order and returns its new stable
+    /// slug id. Errors: [`envelope::EnvelopeError::EmptyName`],
+    /// `NegativeBudget`, `DuplicateName` (case-insensitive against all
+    /// envelopes and the Ignore bucket's name).
+    pub fn add_envelope(
+        &mut self,
+        name: &str,
+        budget: Money,
+    ) -> Result<String, envelope::EnvelopeError> {
+        self.port.add_envelope(name, budget)
+    }
+
+    /// Sets an envelope's display name (trimmed); its id never changes.
+    /// Renaming to its own current name in a different case is allowed.
+    /// The Ignore bucket cannot be renamed.
+    pub fn rename_envelope(
+        &mut self,
+        envelope_id: &str,
+        new_name: &str,
+    ) -> Result<(), envelope::EnvelopeError> {
+        self.port.rename_envelope(envelope_id, new_name)
+    }
+
+    /// Sets an envelope's persisted monthly budget (non-negative).
+    pub fn set_envelope_budget(
+        &mut self,
+        envelope_id: &str,
+        budget: Money,
+    ) -> Result<(), envelope::EnvelopeError> {
+        self.port.set_envelope_budget(envelope_id, budget)
+    }
+
+    /// Deletes an envelope, but only when its balance is zero and it has
+    /// no transactions (otherwise
+    /// [`envelope::EnvelopeError::NotEmpty`]). The rest keeps its order.
+    /// The entire undo stack is cleared as part of the deletion, so no undo
+    /// entry can reference the removed envelope.
+    pub fn remove_envelope(
+        &mut self,
+        envelope_id: &str,
+    ) -> Result<(), envelope::EnvelopeError> {
+        self.port.remove_envelope(envelope_id)
+    }
+
+    /// Sets the account display name (trimmed; non-empty, at most 80
+    /// characters).
+    pub fn set_account_name(&mut self, name: &str) -> Result<(), envelope::EnvelopeError> {
+        const MAX_NAME_CHARS: usize = 80;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(envelope::EnvelopeError::EmptyName);
+        }
+        let len = trimmed.chars().count();
+        if len > MAX_NAME_CHARS {
+            return Err(envelope::EnvelopeError::NameTooLong {
+                len,
+                max: MAX_NAME_CHARS,
+            });
+        }
+        self.name = trimmed.to_string();
+        Ok(())
+    }
+
+    /// Phase 6c: the envelope's history with the `actor` column resolved
+    /// from the account's user table (see
+    /// [`portfolio::Portfolio::envelope_history`] for the row semantics).
+    pub fn envelope_history(
+        &self,
+        envelope_id: &str,
+    ) -> Result<Vec<history::HistoryRow>, history::HistoryError> {
+        self.port
+            .envelope_history_with_users(envelope_id, Some(&self.users))
+    }
+
     /// Registers a user. The id must be non-empty and unique; `username` and
     /// `display_name` are stored as given.
     pub fn add_user(

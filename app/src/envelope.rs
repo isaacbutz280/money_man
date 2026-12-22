@@ -20,6 +20,7 @@
 
 use crate::money::Money;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// A budgeting envelope ("Vope").
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +102,61 @@ pub fn slugify_name(name: &str) -> String {
     }
     slug
 }
+
+/// Errors reported by the Phase 6c envelope-management operations (add,
+/// rename, budget, remove) and the account rename. Typed and panic-free;
+/// every validation happens before any mutation, so a refused operation
+/// leaves the account byte-identical. None of these operations writes an
+/// undo entry — see [`crate::Account::remove_envelope`], which clears the
+/// whole undo stack instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvelopeError {
+    /// The (trimmed) name is empty.
+    EmptyName,
+    /// Another envelope (or the Ignore bucket) already uses this name,
+    /// case-insensitively. Carries the rejected name.
+    DuplicateName(String),
+    /// A budget must not be negative.
+    NegativeBudget,
+    /// No ordinary envelope with that id exists (the Ignore bucket is not
+    /// an ordinary envelope).
+    UnknownEnvelope(String),
+    /// The envelope still has a non-zero balance or transactions and so
+    /// cannot be deleted.
+    NotEmpty,
+    /// The operation targeted the Ignore bucket, which is protected.
+    /// Carries the attempted action ("rename", "delete", "set the budget
+    /// of") for the status bar.
+    CannotModifyIgnore { action: &'static str },
+    /// A name exceeded the maximum length (used by the account rename).
+    NameTooLong { len: usize, max: usize },
+}
+
+impl fmt::Display for EnvelopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => write!(f, "name must not be empty"),
+            Self::DuplicateName(name) => {
+                write!(f, "an envelope named {name:?} already exists")
+            }
+            Self::NegativeBudget => write!(f, "budget must not be negative"),
+            Self::UnknownEnvelope(id) => write!(f, "unknown envelope {id:?}"),
+            Self::NotEmpty => write!(
+                f,
+                "envelope is not empty: it must have a zero balance and no \
+                 transactions before it can be deleted"
+            ),
+            Self::CannotModifyIgnore { action } => {
+                write!(f, "cannot {action} the Ignore bucket")
+            }
+            Self::NameTooLong { len, max } => {
+                write!(f, "name must be at most {max} characters (got {len})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EnvelopeError {}
 
 /// Returns a collision-free envelope id derived from `name`: the slug of the
 /// name, with `_2`, `_3`, ... appended until `used` does not contain it. An
