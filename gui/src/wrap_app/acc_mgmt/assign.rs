@@ -118,6 +118,7 @@ impl Assign {
         let should_save = import_report::needs_save(&report);
         self.last_import = Some(report);
         if should_save {
+            session.bump_revision();
             session.save_account(acc);
         }
     }
@@ -389,6 +390,7 @@ impl Assign {
                                 "Assigned {amount}; {} pending left",
                                 acc.pending_ids().len()
                             ));
+                            session.bump_revision();
                             self.remember_user(session, user_attr.as_ref().map(|(id, _)| id.as_str()));
                             self.model.reset_for_next_transaction();
                             session.save_account(acc);
@@ -412,6 +414,7 @@ impl Assign {
                                 "Ignored {amount}; {} pending left",
                                 acc.pending_ids().len()
                             ));
+                            session.bump_revision();
                             self.remember_user(session, user_attr.as_ref().map(|(id, _)| id.as_str()));
                             self.model.reset_for_next_transaction();
                             session.save_account(acc);
@@ -538,6 +541,7 @@ impl Assign {
                             session
                                 .status
                                 .set_info(format!("Added user {username}"));
+                            session.bump_revision();
                         }
                         Err(e) => {
                             session

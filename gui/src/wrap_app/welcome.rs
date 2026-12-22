@@ -219,6 +219,7 @@ mod tests {
             status: StatusBar::new(),
             backed_up: false,
             needs_retry: false,
+            revision: 0,
             prefs: Prefs::default(),
             prefs_path: None,
         }

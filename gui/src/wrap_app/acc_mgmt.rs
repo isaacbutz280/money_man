@@ -8,6 +8,19 @@ mod assign;
 mod assign_model;
 // Pure import-report text formatting (Phase 6b), unit tested.
 mod import_report;
+// Pure dialog models and history rendering (Phase 6c step 1), unit tested.
+// The `allow(dead_code)` sits until the Envelopes screen (step 2) and the
+// dialogs (step 3) start using each module; it is removed as they are wired.
+#[allow(dead_code)]
+mod adjust_model;
+#[allow(dead_code)]
+mod envelope_form;
+#[allow(dead_code)]
+mod history_cache;
+#[allow(dead_code)]
+mod history_text;
+#[allow(dead_code)]
+mod transfer_model;
 mod home;
 mod vope_mgr;
 
@@ -149,6 +162,7 @@ impl AccMgmt {
         if ui.button("Undo last").clicked() {
             match self.acc.undo_last() {
                 Ok(_) => {
+                    session.bump_revision();
                     session
                         .status
                         .set_info(format!("Undone: {}", summary.description));

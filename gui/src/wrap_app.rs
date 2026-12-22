@@ -23,6 +23,9 @@ pub struct Session {
     pub backed_up: bool,
     /// Set when the last save failed; drives the "Retry save" button.
     pub needs_retry: bool,
+    /// Bumped by every successful account mutation (Phase 6c). The history
+    /// cache uses it to decide when to reload rows for the selected envelope.
+    pub revision: u64,
     /// Remembered user preferences (last path, last user).
     pub prefs: Prefs,
     /// Where preferences are stored; `None` when the platform config
@@ -47,9 +50,16 @@ impl Session {
             status: StatusBar::new(),
             backed_up: false,
             needs_retry: false,
+            revision: 0,
             prefs,
             prefs_path,
         }
+    }
+
+    /// Record that the account changed; call after every successful mutation
+    /// so cached views (envelope history) refresh on the next frame.
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Back up (once per session) and save the account, reporting the
