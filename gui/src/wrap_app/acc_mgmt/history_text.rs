@@ -54,12 +54,7 @@ pub fn history_text(row: &HistoryRow) -> HistoryDisplay {
     }
     if row.split_count > 1 {
         if let Some(total) = &row.total_amount {
-            parts.push(format!(
-                "{} of {}, split {} ways",
-                abs_text(row.amount),
-                abs_text(*total),
-                row.split_count
-            ));
+            parts.push(split_subtitle(row.amount, *total, row.split_count));
         }
     }
     let subtitle = if parts.is_empty() {

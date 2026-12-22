@@ -9,20 +9,17 @@ mod assign_model;
 // Pure import-report text formatting (Phase 6b), unit tested.
 mod import_report;
 // Pure dialog models and history rendering (Phase 6c step 1), unit tested.
-// The `allow(dead_code)` sits until the Envelopes screen (step 2) and the
-// dialogs (step 3) start using each module; it is removed as they are wired.
-#[allow(dead_code)]
-mod adjust_model;
-#[allow(dead_code)]
-mod envelope_form;
-#[allow(dead_code)]
-mod history_cache;
-#[allow(dead_code)]
-mod history_text;
+// The `allow(dead_code)` sits until the Transfer…/Adjust balance… dialogs
+// (step 3) start using the modules; it is removed once wired.
 #[allow(dead_code)]
 mod transfer_model;
+#[allow(dead_code)]
+mod adjust_model;
+mod envelope_form;
+mod envelopes;
+mod history_cache;
+mod history_text;
 mod home;
-mod vope_mgr;
 
 // Another similar override to the egui::App
 trait AccDisp {
@@ -74,7 +71,7 @@ impl AccMgmt {
             disp: vec![
                 Box::<home::Home>::default(),
                 Box::<assign::Assign>::default(),
-                Box::<vope_mgr::VopeMgr>::default(),
+                Box::<envelopes::Envelopes>::default(),
             ],
             acc,
         }

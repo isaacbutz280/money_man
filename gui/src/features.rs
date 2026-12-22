@@ -1,7 +1,6 @@
 pub mod acc_table;
 mod menu_bar;
 pub mod piechart;
-pub mod vope_hist;
 pub mod welcome_msg;
 pub use menu_bar::Menu;
 
