@@ -8,12 +8,9 @@ mod assign;
 mod assign_model;
 // Pure import-report text formatting (Phase 6b), unit tested.
 mod import_report;
-// Pure dialog models and history rendering (Phase 6c step 1), unit tested.
-// The `allow(dead_code)` sits until the Transfer…/Adjust balance… dialogs
-// (step 3) start using the modules; it is removed once wired.
-#[allow(dead_code)]
+// Pure dialog models and history rendering (Phase 6c step 1), unit tested
+// and wired into the Envelopes screen (step 2) and dialogs (step 3).
 mod transfer_model;
-#[allow(dead_code)]
 mod adjust_model;
 mod envelope_form;
 mod envelopes;

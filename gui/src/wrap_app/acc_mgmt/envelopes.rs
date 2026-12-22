@@ -5,12 +5,15 @@
 //! The Transfer…/Adjust balance… dialogs arrive in step 3.
 
 use crate::wrap_app::Session;
+use app::money::Money;
+use chrono::Utc;
 use eframe::egui;
 
-use super::adjust_model::{signed_text, AdjustModel};
+use super::adjust_model::{signed_text, AdjustMode, AdjustModel};
 use super::envelope_form::EnvelopeForm;
 use super::history_cache::HistoryCache;
 use super::history_text::history_text;
+use super::transfer_model::{validate_transfer, TransferModel};
 
 /// Fixed history row height (points); `ScrollArea::show_rows` needs it.
 const ROW_HEIGHT: f32 = 42.0;
@@ -35,11 +38,18 @@ pub struct Envelopes {
     show_rename: bool,
     show_budget: bool,
     show_delete_confirm: bool,
+    show_transfer: bool,
+    show_adjust: bool,
     /// Raw fields of the New envelope / Rename / Edit budget windows.
     form: EnvelopeForm,
-    /// Raw fields of the Adjust balance window (wired up in step 3).
-    #[allow(dead_code)]
+    /// Raw fields of the Transfer… window.
+    transfer: TransferModel,
+    /// User id attributed to the transfer, if any.
+    transfer_user: Option<String>,
+    /// Raw fields of the Adjust balance… window.
     adjust: AdjustModel,
+    /// User id attributed to the adjustment, if any.
+    adjust_user: Option<String>,
 }
 
 impl Default for Envelopes {
@@ -57,8 +67,13 @@ impl Envelopes {
             show_rename: false,
             show_budget: false,
             show_delete_confirm: false,
+            show_transfer: false,
+            show_adjust: false,
             form: EnvelopeForm::default(),
+            transfer: TransferModel::default(),
+            transfer_user: None,
             adjust: AdjustModel::default(),
+            adjust_user: None,
         }
     }
 
@@ -82,6 +97,66 @@ impl Envelopes {
         self.show_rename = false;
         self.show_budget = false;
         self.show_delete_confirm = false;
+        self.show_transfer = false;
+        self.show_adjust = false;
+    }
+
+    /// `(id, name)` pairs of every envelope (the Ignore bucket is not part
+    /// of `view_vopes`, so it is excluded automatically).
+    fn envelope_pairs(acc: &app::Account) -> Vec<(String, String)> {
+        acc.get_portfolio()
+            .view_vopes()
+            .iter()
+            .map(|(id, env)| (id.clone(), env.name.clone()))
+            .collect()
+    }
+
+    /// Remember the attributed user (by id) for the next launch.
+    fn remember_user(&self, session: &mut Session, user: Option<&str>) {
+        if let Some(id) = user {
+            session.prefs.last_user = Some(id.to_string());
+            session.remember_prefs();
+        }
+    }
+
+    /// "(no user)" plus the account's users; writes the chosen id into
+    /// `selected`. `id_source` keeps the two dialogs' combos distinct.
+    fn user_combo(
+        ui: &mut egui::Ui,
+        acc: &app::Account,
+        selected: &mut Option<String>,
+        id_source: &str,
+    ) {
+        let selected_text = selected
+            .as_ref()
+            .and_then(|id| acc.get_users().get(id))
+            .map(|user| {
+                if user.display_name.is_empty() {
+                    user.username.clone()
+                } else {
+                    user.display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| "(no user)".to_string());
+        // `None` = no change, `Some(None)` = "(no user)", `Some(Some(id))` = user.
+        let mut picked: Option<Option<String>> = None;
+        let _ = egui::ComboBox::from_id_source(id_source)
+            .selected_text(selected_text)
+            .width(200.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut picked, Some(None), "(no user)");
+                for (id, user) in acc.get_users() {
+                    let label = if user.display_name.is_empty() {
+                        user.username.as_str()
+                    } else {
+                        user.display_name.as_str()
+                    };
+                    ui.selectable_value(&mut picked, Some(Some(id.clone())), label);
+                }
+            });
+        if let Some(choice) = picked {
+            *selected = choice;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -175,12 +250,14 @@ impl Envelopes {
         });
         ui.separator();
 
-        // Action buttons (Transfer…/Adjust balance… are wired in step 3).
+        // Action buttons.
         ui.horizontal(|ui| {
-            ui.add_enabled(false, egui::Button::new("Transfer…"))
-                .on_hover_text("Dialog arrives in Phase 6c step 3");
-            ui.add_enabled(false, egui::Button::new("Adjust balance…"))
-                .on_hover_text("Dialog arrives in Phase 6c step 3");
+            if ui.button("Transfer…").clicked() {
+                self.open_transfer(acc, session);
+            }
+            if ui.button("Adjust balance…").clicked() {
+                self.open_adjust(acc, session);
+            }
             if ui.button("Rename…").clicked() {
                 self.close_dialogs();
                 self.form = EnvelopeForm {
@@ -219,6 +296,39 @@ impl Envelopes {
         self.rename_window(ui, acc, session);
         self.budget_window(ui, acc, session);
         self.delete_confirm_window(ui, acc, session);
+        self.transfer_window(ui, acc, session);
+        self.adjust_window(ui, acc, session);
+    }
+
+    /// Open the Transfer… dialog: `from` is pre-set to the selected
+    /// envelope, the user defaults to the remembered one (if it still exists).
+    fn open_transfer(&mut self, acc: &app::Account, session: &Session) {
+        self.close_dialogs();
+        self.transfer = TransferModel {
+            from: self.selected.clone().unwrap_or_default(),
+            to: String::new(),
+            amount_text: String::new(),
+            note: String::new(),
+        };
+        self.transfer_user = Self::remembered_user(acc, session);
+        self.show_transfer = true;
+    }
+
+    /// Open the Adjust balance… dialog for the selected envelope.
+    fn open_adjust(&mut self, acc: &app::Account, session: &Session) {
+        self.close_dialogs();
+        self.adjust = AdjustModel::default();
+        self.adjust_user = Self::remembered_user(acc, session);
+        self.show_adjust = true;
+    }
+
+    /// The remembered user id, but only if that user still exists.
+    fn remembered_user(acc: &app::Account, session: &Session) -> Option<String> {
+        session
+            .prefs
+            .last_user
+            .clone()
+            .filter(|id| acc.get_users().contains_key(id))
     }
 
     /// The virtualised history list for the selected envelope.
@@ -497,6 +607,204 @@ impl Envelopes {
             self.show_delete_confirm = false;
         } else if !open {
             self.show_delete_confirm = false;
+        }
+    }
+
+    fn transfer_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
+        if !self.show_transfer {
+            return;
+        }
+        let mut open = true;
+        let mut cancelled = false;
+        let mut error: Option<String> = None;
+        // (amount, from name, to name) once the transfer succeeded.
+        let mut done: Option<(Money, String, String)> = None;
+        let envelopes = Self::envelope_pairs(acc);
+        let name_of = |id: &str| {
+            envelopes
+                .iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_default()
+        };
+
+        egui::Window::new("Transfer")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label("From");
+                let mut picked_from: Option<String> = None;
+                let _ = egui::ComboBox::from_id_source("transfer_from")
+                    .selected_text(if self.transfer.from.is_empty() {
+                        "(choose)".to_string()
+                    } else {
+                        name_of(&self.transfer.from)
+                    })
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &envelopes {
+                            ui.selectable_value(&mut picked_from, Some(id.clone()), name);
+                        }
+                    });
+                if let Some(id) = picked_from {
+                    self.transfer.from = id;
+                }
+
+                ui.label("To");
+                let mut picked_to: Option<String> = None;
+                let _ = egui::ComboBox::from_id_source("transfer_to")
+                    .selected_text(if self.transfer.to.is_empty() {
+                        "(choose)".to_string()
+                    } else {
+                        name_of(&self.transfer.to)
+                    })
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &envelopes {
+                            if id != &self.transfer.from {
+                                ui.selectable_value(&mut picked_to, Some(id.clone()), name);
+                            }
+                        }
+                    });
+                if let Some(id) = picked_to {
+                    self.transfer.to = id;
+                }
+
+                ui.label("Amount");
+                ui.text_edit_singleline(&mut self.transfer.amount_text);
+                ui.label("Note (optional)");
+                ui.text_edit_singleline(&mut self.transfer.note);
+                ui.label("Performed by");
+                Self::user_combo(ui, acc, &mut self.transfer_user, "transfer_user");
+                if let Some(error) = &error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Transfer").clicked() {
+                        match validate_transfer(&self.transfer, &envelopes) {
+                            Err(message) => error = Some(message),
+                            Ok(request) => {
+                                match acc.transfer_between_envelopes(
+                                    &request.from,
+                                    &request.to,
+                                    request.amount,
+                                    self.transfer_user.as_deref(),
+                                    request.note,
+                                    Utc::now(),
+                                ) {
+                                    Err(e) => error = Some(e.to_string()),
+                                    Ok(_) => done = Some((
+                                        request.amount,
+                                        name_of(&request.from),
+                                        name_of(&request.to),
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if cancelled {
+            open = false;
+        }
+        if let Some((amount, from_name, to_name)) = done {
+            self.remember_user(session, self.transfer_user.as_deref());
+            session.bump_revision();
+            session.save_account(acc);
+            session.status
+                .set_info(format!("Transferred {amount} from {from_name} to {to_name}"));
+            self.show_transfer = false;
+        } else if !open {
+            self.show_transfer = false;
+        }
+    }
+
+    fn adjust_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
+        if !self.show_adjust {
+            return;
+        }
+        let Some(selected_id) = self.selected.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut cancelled = false;
+        let mut error: Option<String> = None;
+        let mut done = false;
+        let current_balance = acc
+            .get_portfolio()
+            .view_vopes()
+            .get(&selected_id)
+            .map(|env| env.actual_amount)
+            .unwrap_or(Money::ZERO);
+
+        egui::Window::new("Adjust balance")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.radio_value(&mut self.adjust.mode, AdjustMode::ByDelta, "Change by");
+                ui.radio_value(&mut self.adjust.mode, AdjustMode::SetBalance, "Set balance to");
+                ui.label("Amount");
+                ui.text_edit_singleline(&mut self.adjust.amount_text);
+                ui.label("Note (optional)");
+                ui.text_edit_singleline(&mut self.adjust.note);
+                ui.label("Performed by");
+                Self::user_combo(ui, acc, &mut self.adjust_user, "adjust_user");
+                // Live preview of what the correction will do.
+                ui.add_space(6.0);
+                ui.weak(self.adjust.describe(current_balance));
+                ui.weak("Corrections appear in history and can be undone from the sidebar.");
+                if let Some(error) = &error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Adjust").clicked() {
+                        match self.adjust.build(current_balance) {
+                            Err(message) => error = Some(message),
+                            Ok(request) => {
+                                match acc.adjust_envelope_balance(
+                                    &selected_id,
+                                    request.delta,
+                                    self.adjust_user.as_deref(),
+                                    request.note,
+                                    Utc::now(),
+                                ) {
+                                    Err(e) => error = Some(e.to_string()),
+                                    Ok(_) => done = true,
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if cancelled {
+            open = false;
+        }
+        if done {
+            self.remember_user(session, self.adjust_user.as_deref());
+            session.bump_revision();
+            session.save_account(acc);
+            session.status.set_info("Balance adjusted");
+            self.show_adjust = false;
+        } else if !open {
+            self.show_adjust = false;
         }
     }
 }
