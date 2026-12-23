@@ -126,7 +126,10 @@ pub struct ParsedCsv {
 #[derive(Debug)]
 pub enum ImportError {
     /// The file could not be read at all (missing, directory, permissions).
-    UnreadableFile { path: PathBuf, source: std::io::Error },
+    UnreadableFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     /// The header record does not match either supported layout. `found`
     /// holds the normalized header names (BOM stripped, trimmed, lowercased)
     /// in file order; empty when the file is empty or its header could not be
@@ -223,11 +226,7 @@ fn has_simple_columns(names: &[String]) -> bool {
 /// stray negative value still means money going out). `None` only for
 /// `i64::MIN`, which [`Money::parse`] can never produce.
 fn neg_abs(m: Money) -> Option<Money> {
-    let abs = if m.is_negative() {
-        m.checked_neg()?
-    } else {
-        m
-    };
+    let abs = if m.is_negative() { m.checked_neg()? } else { m };
     abs.checked_neg()
 }
 
@@ -396,24 +395,24 @@ fn parse_bank_rows(
         // Debit (money out) OR Credit (money in), never both, never neither.
         let debit_raw = record[cols.debit].trim();
         let credit_raw = record[cols.credit].trim();
-        let amount_result: Result<Money, String> =
-            if debit_raw.is_empty() && credit_raw.is_empty() {
-                Err("no amount".to_string())
-            } else if !debit_raw.is_empty() && !credit_raw.is_empty() {
-                Err("both debit and credit set".to_string())
-            } else if !debit_raw.is_empty() {
-                match Money::parse(debit_raw) {
-                    Ok(m) => neg_abs(m)
-                        .ok_or_else(|| format!("invalid amount {:?}: out of range", debit_raw)),
-                    Err(e) => Err(format!("invalid amount {:?}: {e}", debit_raw)),
-                }
-            } else {
-                match Money::parse(credit_raw) {
-                    Ok(m) => pos_abs(m)
-                        .ok_or_else(|| format!("invalid amount {:?}: out of range", credit_raw)),
-                    Err(e) => Err(format!("invalid amount {:?}: {e}", credit_raw)),
-                }
-            };
+        let amount_result: Result<Money, String> = if debit_raw.is_empty() && credit_raw.is_empty()
+        {
+            Err("no amount".to_string())
+        } else if !debit_raw.is_empty() && !credit_raw.is_empty() {
+            Err("both debit and credit set".to_string())
+        } else if !debit_raw.is_empty() {
+            match Money::parse(debit_raw) {
+                Ok(m) => neg_abs(m)
+                    .ok_or_else(|| format!("invalid amount {:?}: out of range", debit_raw)),
+                Err(e) => Err(format!("invalid amount {:?}: {e}", debit_raw)),
+            }
+        } else {
+            match Money::parse(credit_raw) {
+                Ok(m) => pos_abs(m)
+                    .ok_or_else(|| format!("invalid amount {:?}: out of range", credit_raw)),
+                Err(e) => Err(format!("invalid amount {:?}: {e}", credit_raw)),
+            }
+        };
         let amount = match amount_result {
             Ok(m) => m,
             Err(message) => {
@@ -503,7 +502,11 @@ pub fn parse_csv_auto<R: Read>(
     // Bank first (more specific: it requires Post Date + Debit + Credit).
     if let Some(cols) = bank_columns(&names) {
         out.format = Some(CsvFormat::Bank);
-        let skip: Vec<String> = options.skip_status.iter().map(|s| s.to_lowercase()).collect();
+        let skip: Vec<String> = options
+            .skip_status
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
         parse_bank_rows(&mut records, &mut out, &mut line_no, &cols, &skip);
         return Ok(out);
     }

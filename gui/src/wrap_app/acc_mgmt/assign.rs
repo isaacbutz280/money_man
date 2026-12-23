@@ -112,7 +112,9 @@ impl Assign {
         for line in import_report::row_error_lines(&report.files) {
             log::warn!("CSV row skipped: {line}");
         }
-        session.status.set_info(import_report::status_line(&report.totals));
+        session
+            .status
+            .set_info(import_report::status_line(&report.totals));
         // Save only when something was imported; a failed save keeps the
         // in-memory import and arms the sidepanel's "Retry save" button.
         let should_save = import_report::needs_save(&report);
@@ -279,8 +281,7 @@ impl Assign {
                                 );
                             }
                             AssignMode::Amounts => {
-                                let text =
-                                    self.amount_texts.entry(row.id.clone()).or_default();
+                                let text = self.amount_texts.entry(row.id.clone()).or_default();
                                 ui.text_edit_singleline(text);
                             }
                             AssignMode::Even => {}
@@ -347,15 +348,14 @@ impl Assign {
 
             ui.horizontal(|ui| {
                 // (user id, username) of the selected user, if any.
-                let user_attr: Option<(String, String)> =
-                    if self.user_idx == ADD_USER {
-                        None
-                    } else {
-                        acc.get_users()
-                            .iter()
-                            .nth(self.user_idx)
-                            .map(|(id, u)| (id.clone(), u.username.clone()))
-                    };
+                let user_attr: Option<(String, String)> = if self.user_idx == ADD_USER {
+                    None
+                } else {
+                    acc.get_users()
+                        .iter()
+                        .nth(self.user_idx)
+                        .map(|(id, u)| (id.clone(), u.username.clone()))
+                };
                 self.model.user = user_attr.as_ref().map(|(_, username)| username.clone());
                 let note = {
                     let trimmed = self.model.note.trim();
@@ -391,7 +391,10 @@ impl Assign {
                                 acc.pending_ids().len()
                             ));
                             session.bump_revision();
-                            self.remember_user(session, user_attr.as_ref().map(|(id, _)| id.as_str()));
+                            self.remember_user(
+                                session,
+                                user_attr.as_ref().map(|(id, _)| id.as_str()),
+                            );
                             self.model.reset_for_next_transaction();
                             session.save_account(acc);
                         }
@@ -415,7 +418,10 @@ impl Assign {
                                 acc.pending_ids().len()
                             ));
                             session.bump_revision();
-                            self.remember_user(session, user_attr.as_ref().map(|(id, _)| id.as_str()));
+                            self.remember_user(
+                                session,
+                                user_attr.as_ref().map(|(id, _)| id.as_str()),
+                            );
                             self.model.reset_for_next_transaction();
                             session.save_account(acc);
                         }
@@ -538,15 +544,11 @@ impl Assign {
                             self.show_add_user = false;
                             self.new_username.clear();
                             self.new_display_name.clear();
-                            session
-                                .status
-                                .set_info(format!("Added user {username}"));
+                            session.status.set_info(format!("Added user {username}"));
                             session.bump_revision();
                         }
                         Err(e) => {
-                            session
-                                .status
-                                .set_error(format!("Could not add user: {e}"));
+                            session.status.set_error(format!("Could not add user: {e}"));
                         }
                     }
                 }
@@ -628,7 +630,9 @@ mod tests {
     fn sync_amount_inputs_ignores_non_amounts_modes() {
         let mut assign = assign_with_two_envelopes();
         assign.model.envelopes[0].selected = true;
-        assign.amount_texts.insert("e1".to_string(), "5.00".to_string());
+        assign
+            .amount_texts
+            .insert("e1".to_string(), "5.00".to_string());
         assert!(assign.sync_amount_inputs().is_empty());
         assert_eq!(assign.model.envelopes[0].amount, Money::ZERO);
     }
@@ -639,8 +643,12 @@ mod tests {
         assign.model.mode = AssignMode::Amounts;
         assign.model.envelopes[0].selected = true;
         assign.model.envelopes[1].selected = true;
-        assign.amount_texts.insert("e1".to_string(), "10.50".to_string());
-        assign.amount_texts.insert("e2".to_string(), "-2.25".to_string());
+        assign
+            .amount_texts
+            .insert("e1".to_string(), "10.50".to_string());
+        assign
+            .amount_texts
+            .insert("e2".to_string(), "-2.25".to_string());
         assert!(assign.sync_amount_inputs().is_empty());
         assert_eq!(
             assign.model.envelopes[0].amount,
@@ -658,8 +666,12 @@ mod tests {
         assign.model.mode = AssignMode::Amounts;
         assign.model.envelopes[0].selected = true;
         // e2 stays unselected: its (invalid) buffer must not be parsed.
-        assign.amount_texts.insert("e1".to_string(), "10.00".to_string());
-        assign.amount_texts.insert("e2".to_string(), "abc".to_string());
+        assign
+            .amount_texts
+            .insert("e1".to_string(), "10.00".to_string());
+        assign
+            .amount_texts
+            .insert("e2".to_string(), "abc".to_string());
         assert!(assign.sync_amount_inputs().is_empty());
 
         assign.model.envelopes[1].selected = true;

@@ -102,7 +102,9 @@ struct RowSeed {
 /// Parses an RFC 3339 timestamp into UTC; `None` when absent or not
 /// parseable (history rows then simply carry no `at`).
 fn parse_utc_timestamp(raw: Option<&str>) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw?).ok().map(|dt| dt.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(raw?)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Resolves the `actor` column of a history row (Phase 6c): the user's
@@ -127,7 +129,6 @@ fn resolve_actor(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxState {
-
     /// Waiting in `pending_transaction_ids`, unallocated.
     Pending,
     /// Carries one or more envelope allocations.
@@ -329,11 +330,7 @@ impl Portfolio {
     /// appends the id to the pending queue (Phase 3 CSV import). Crate-
     /// internal: callers must have checked [`Self::contains_transaction`
     /// ] first (the id must be unknown to the portfolio).
-    pub(crate) fn catalog_pending_transaction(
-        &mut self,
-        id: String,
-        tx: transaction::Transaction,
-    ) {
+    pub(crate) fn catalog_pending_transaction(&mut self, id: String, tx: transaction::Transaction) {
         self.transactions.insert(id.clone(), tx);
         self.pending_transaction_ids.push(id);
     }
@@ -505,8 +502,10 @@ impl Portfolio {
 
         let performed_by = tx.performed_by.clone();
         let performed_at = tx.performed_at.clone();
-        self.transactions
-            .insert(tx_id.clone(), transaction::Transaction::EnvelopeTransfer(tx));
+        self.transactions.insert(
+            tx_id.clone(),
+            transaction::Transaction::EnvelopeTransfer(tx),
+        );
         if let Some(env) = self.envelopes.get_mut(&from_id) {
             env.actual_amount = from_new;
             env.transaction_ids.push(tx_id.clone());
@@ -553,8 +552,10 @@ impl Portfolio {
         let performed_by = tx.performed_by.clone();
         let performed_at = tx.performed_at.clone();
         let tx_amount = tx.amount;
-        self.transactions
-            .insert(tx_id.clone(), transaction::Transaction::BalanceAdjustment(tx));
+        self.transactions.insert(
+            tx_id.clone(),
+            transaction::Transaction::BalanceAdjustment(tx),
+        );
         if let Some(env) = self.envelopes.get_mut(&env_id) {
             env.actual_amount = new_balance;
             env.transaction_ids.push(tx_id.clone());
@@ -626,9 +627,7 @@ impl Portfolio {
                 envelope_id,
                 amount,
                 ..
-            } => {
-                return self.undo_adjustment(transaction_id.clone(), envelope_id.clone(), *amount)
-            }
+            } => return self.undo_adjustment(transaction_id.clone(), envelope_id.clone(), *amount),
             _ => {}
         }
 
@@ -703,9 +702,7 @@ impl Portfolio {
         }
         for (env_id, amt) in &after_allocs {
             let slot = deltas.entry(env_id.clone()).or_insert(Money::ZERO);
-            *slot = slot
-                .checked_sub(amt)
-                .ok_or_else(|| UndoError::Overflow)?;
+            *slot = slot.checked_sub(amt).ok_or_else(|| UndoError::Overflow)?;
         }
         for (env_id, delta) in &deltas {
             let env = self
@@ -750,7 +747,12 @@ impl Portfolio {
         }
         // 3. Leave the ignore bucket exactly as ignoring had entered it.
         if after_state == TxState::Ignored {
-            if let Some(pos) = self.ignore.transaction_ids.iter().position(|id| id == &tx_id) {
+            if let Some(pos) = self
+                .ignore
+                .transaction_ids
+                .iter()
+                .position(|id| id == &tx_id)
+            {
                 self.ignore.transaction_ids.remove(pos);
                 if pos < self.ignore.allocations.len() {
                     self.ignore.allocations.remove(pos);
@@ -994,16 +996,16 @@ impl Portfolio {
         let mut deltas: BTreeMap<String, Money> = BTreeMap::new();
         for (env_id, amt) in &before_allocations {
             let slot = deltas.entry(env_id.clone()).or_insert(Money::ZERO);
-            *slot = slot
-                .checked_sub(amt)
-                .ok_or_else(|| AssignError::OverflowOrInvalid("balance delta overflow".to_string()))?;
+            *slot = slot.checked_sub(amt).ok_or_else(|| {
+                AssignError::OverflowOrInvalid("balance delta overflow".to_string())
+            })?;
         }
         if let Some(plan) = plan {
             for (env_id, share) in &plan.shares {
                 let slot = deltas.entry(env_id.clone()).or_insert(Money::ZERO);
-                *slot = slot
-                    .checked_add(share)
-                    .ok_or_else(|| AssignError::OverflowOrInvalid("balance delta overflow".to_string()))?;
+                *slot = slot.checked_add(share).ok_or_else(|| {
+                    AssignError::OverflowOrInvalid("balance delta overflow".to_string())
+                })?;
             }
         }
         for (env_id, delta) in &deltas {
@@ -1011,28 +1013,33 @@ impl Portfolio {
                 .envelopes
                 .get(env_id)
                 .ok_or_else(|| AssignError::UnknownEnvelope(env_id.clone()))?;
-            env.actual_amount
-                .checked_add(delta)
-                .ok_or_else(|| AssignError::OverflowOrInvalid("envelope balance overflow".to_string()))?;
+            env.actual_amount.checked_add(delta).ok_or_else(|| {
+                AssignError::OverflowOrInvalid("envelope balance overflow".to_string())
+            })?;
         }
         let mut ignore_actual = self.ignore.actual_amount;
         if before_state == TxState::Ignored {
-            ignore_actual = ignore_actual
-                .checked_sub(&amount)
-                .ok_or_else(|| AssignError::OverflowOrInvalid("ignore bucket overflow".to_string()))?;
+            ignore_actual = ignore_actual.checked_sub(&amount).ok_or_else(|| {
+                AssignError::OverflowOrInvalid("ignore bucket overflow".to_string())
+            })?;
         }
         if let Some(plan) = plan {
             if plan.ignore {
-                ignore_actual = ignore_actual
-                    .checked_add(&amount)
-                    .ok_or_else(|| AssignError::OverflowOrInvalid("ignore bucket overflow".to_string()))?;
+                ignore_actual = ignore_actual.checked_add(&amount).ok_or_else(|| {
+                    AssignError::OverflowOrInvalid("ignore bucket overflow".to_string())
+                })?;
             }
         }
 
         // ---- mutate ----------------------------------------------------
         // 1. Leave the ignore bucket if we were ignoring.
         if before_state == TxState::Ignored {
-            if let Some(pos) = self.ignore.transaction_ids.iter().position(|id| id == tx_id) {
+            if let Some(pos) = self
+                .ignore
+                .transaction_ids
+                .iter()
+                .position(|id| id == tx_id)
+            {
                 self.ignore.transaction_ids.remove(pos);
                 if pos < self.ignore.allocations.len() {
                     self.ignore.allocations.remove(pos);
@@ -1045,10 +1052,9 @@ impl Portfolio {
                 continue;
             }
             if let Some(env) = self.envelopes.get_mut(env_id) {
-                env.actual_amount = env
-                    .actual_amount
-                    .checked_add(delta)
-                    .ok_or_else(|| AssignError::OverflowOrInvalid("envelope balance overflow".to_string()))?;
+                env.actual_amount = env.actual_amount.checked_add(delta).ok_or_else(|| {
+                    AssignError::OverflowOrInvalid("envelope balance overflow".to_string())
+                })?;
             }
         }
         // 3. Envelope indexes: drop the id where the old plan allocated it
@@ -1131,7 +1137,11 @@ impl Portfolio {
             Some(_) => TxState::Assigned,
             None => TxState::Pending,
         };
-        let after_note = self.transactions.get(tx_id).map(current_note).unwrap_or(None);
+        let after_note = self
+            .transactions
+            .get(tx_id)
+            .map(current_note)
+            .unwrap_or(None);
         self.undo_stack.push(UndoEntry::Assignment {
             transaction_id: tx_id.to_string(),
             performed_by: user.map(str::to_string),
@@ -1450,10 +1460,7 @@ impl Portfolio {
     /// the raw user id here (display-name and username resolution needs the
     /// account's user table); use [`crate::Account::envelope_history`] for
     /// fully resolved rows.
-    pub fn envelope_history(
-        &self,
-        envelope_id: &str,
-    ) -> Result<Vec<HistoryRow>, HistoryError> {
+    pub fn envelope_history(&self, envelope_id: &str) -> Result<Vec<HistoryRow>, HistoryError> {
         self.envelope_history_with_users(envelope_id, None)
     }
 
@@ -1473,23 +1480,21 @@ impl Portfolio {
         let mut rows = Vec::with_capacity(env.transaction_ids.len());
         let mut balance = env.opening_balance_minor;
         for id in &env.transaction_ids {
-            let tx = self.transactions.get(id).ok_or_else(|| {
-                HistoryError::DanglingReference {
+            let tx = self
+                .transactions
+                .get(id)
+                .ok_or_else(|| HistoryError::DanglingReference {
                     transaction_id: id.clone(),
                     envelope_id: envelope_id.to_string(),
-                }
-            })?;
+                })?;
             let seed = match tx {
                 transaction::Transaction::Bank(bank) => {
-                    let alloc = bank
-                        .allocations
-                        .get(envelope_id)
-                        .ok_or_else(|| {
-                            HistoryError::DanglingReference {
-                                transaction_id: id.clone(),
-                                envelope_id: envelope_id.to_string(),
-                            }
-                        })?;
+                    let alloc = bank.allocations.get(envelope_id).ok_or_else(|| {
+                        HistoryError::DanglingReference {
+                            transaction_id: id.clone(),
+                            envelope_id: envelope_id.to_string(),
+                        }
+                    })?;
                     let split_count = bank.allocations.len().max(1);
                     RowSeed {
                         kind: HistoryKind::Bank,
@@ -1511,15 +1516,14 @@ impl Portfolio {
                 transaction::Transaction::EnvelopeTransfer(t) => {
                     // A clean file indexes a transfer only under the
                     // envelopes it touches; `else` is the receiving side.
-                    let (amount, counterparty_id) =
-                        if t.from_envelope_id == envelope_id {
-                            (
-                                t.amount.checked_neg().ok_or(HistoryError::Overflow)?,
-                                t.to_envelope_id.clone(),
-                            )
-                        } else {
-                            (t.amount, t.from_envelope_id.clone())
-                        };
+                    let (amount, counterparty_id) = if t.from_envelope_id == envelope_id {
+                        (
+                            t.amount.checked_neg().ok_or(HistoryError::Overflow)?,
+                            t.to_envelope_id.clone(),
+                        )
+                    } else {
+                        (t.amount, t.from_envelope_id.clone())
+                    };
                     RowSeed {
                         kind: HistoryKind::Transfer,
                         date: t.date,
@@ -1546,7 +1550,9 @@ impl Portfolio {
                     counterparty: None,
                 },
             };
-            balance = balance.checked_add(&seed.amount).ok_or(HistoryError::Overflow)?;
+            balance = balance
+                .checked_add(&seed.amount)
+                .ok_or(HistoryError::Overflow)?;
             rows.push(HistoryRow {
                 transaction_id: id.clone(),
                 kind: seed.kind,
@@ -1600,8 +1606,10 @@ impl Portfolio {
         }
         let mut used: HashSet<String> = self.envelopes.keys().cloned().collect();
         let id = envelope::unique_slug_id(trimmed, &mut used);
-        self.envelopes
-            .insert(id.clone(), envelope::Envelope::new(trimmed.to_string(), budget));
+        self.envelopes.insert(
+            id.clone(),
+            envelope::Envelope::new(trimmed.to_string(), budget),
+        );
         Ok(id)
     }
 

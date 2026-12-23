@@ -36,9 +36,7 @@ impl HistoryCache {
     where
         F: FnOnce(&str) -> Result<Vec<HistoryRow>, String>,
     {
-        let stale = !self.loaded
-            || self.envelope_id != envelope_id
-            || self.revision != revision;
+        let stale = !self.loaded || self.envelope_id != envelope_id || self.revision != revision;
         if stale {
             let rows = loader(envelope_id)?;
             self.envelope_id = envelope_id.to_string();

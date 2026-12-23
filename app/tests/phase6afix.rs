@@ -56,7 +56,10 @@ fn parse_accepts_sub_dollar_amounts() {
     assert!(Money::parse("-$..99").is_err());
     // Identical to their zero-padded twins.
     assert_eq!(Money::parse(".11").unwrap(), Money::parse("0.11").unwrap());
-    assert_eq!(Money::parse("-.50").unwrap(), Money::parse("-0.50").unwrap());
+    assert_eq!(
+        Money::parse("-.50").unwrap(),
+        Money::parse("-0.50").unwrap()
+    );
     assert_eq!(Money::parse("$.99").unwrap(), Money::parse("0.99").unwrap());
 }
 
@@ -77,20 +80,26 @@ fn parse_still_rejects_invalid_input() {
         Money::parse("--1.00"),
         Err(MoneyError::Invalid(_))
     ));
-    assert!(matches!(
-        Money::parse("1.2.3"),
-        Err(MoneyError::Invalid(_))
-    ));
+    assert!(matches!(Money::parse("1.2.3"), Err(MoneyError::Invalid(_))));
     assert!(matches!(Money::parse("abc"), Err(MoneyError::Invalid(_))));
 }
 
 #[test]
 fn previously_accepted_inputs_parse_identically() {
-    assert_eq!(Money::parse("12.34").unwrap(), Money::from_minor_units(1234));
-    assert_eq!(Money::parse("-12.34").unwrap(), Money::from_minor_units(-1234));
+    assert_eq!(
+        Money::parse("12.34").unwrap(),
+        Money::from_minor_units(1234)
+    );
+    assert_eq!(
+        Money::parse("-12.34").unwrap(),
+        Money::from_minor_units(-1234)
+    );
     assert_eq!(Money::parse("0.01").unwrap(), Money::from_minor_units(1));
     assert_eq!(Money::parse("100").unwrap(), Money::from_minor_units(10000));
-    assert_eq!(Money::parse("$-5.00").unwrap(), Money::from_minor_units(-500));
+    assert_eq!(
+        Money::parse("$-5.00").unwrap(),
+        Money::from_minor_units(-500)
+    );
     assert_eq!(
         Money::parse("- $1,234.56").unwrap(),
         Money::from_minor_units(-123456)
@@ -146,7 +155,11 @@ fn csv_import_accepts_sub_dollar_amounts() {
     let amounts: Vec<i64> = acc
         .pending_ids()
         .iter()
-        .map(|id| acc.get_transaction(id).map(|t| t.amount().minor_units()).unwrap_or(0))
+        .map(|id| {
+            acc.get_transaction(id)
+                .map(|t| t.amount().minor_units())
+                .unwrap_or(0)
+        })
         .collect();
     assert_eq!(amounts, vec![11, -50, 99, -1, 500, -123456]);
 }

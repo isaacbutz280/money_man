@@ -3,11 +3,11 @@
 #![warn(clippy::all)]
 
 // Module definitions
-pub mod wrap_app;   // This is our main app
 mod features;
-pub mod status;     // Bottom status bar (Phase 6a)
-pub mod prefs;      // Remembered user preferences (Phase 6a)
-pub mod save;       // Save guard: backup-then-save (Phase 6a)
+pub mod prefs; // Remembered user preferences (Phase 6a)
+pub mod save;
+pub mod status; // Bottom status bar (Phase 6a)
+pub mod wrap_app; // This is our main app // Save guard: backup-then-save (Phase 6a)
 
 pub fn start(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
     Box::new(wrap_app::WrapApp::new(cc))

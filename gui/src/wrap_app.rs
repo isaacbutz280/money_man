@@ -81,7 +81,8 @@ impl Session {
     pub fn remember_prefs(&mut self) {
         if let Some(path) = self.prefs_path.clone() {
             if let Err(msg) = self.prefs.save(&path) {
-                self.status.set_error(format!("Could not remember preferences: {msg}"));
+                self.status
+                    .set_error(format!("Could not remember preferences: {msg}"));
             }
         }
     }

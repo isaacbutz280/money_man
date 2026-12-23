@@ -167,7 +167,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "a.csv");
         assert_eq!(rows[0].format, "Bank");
-        assert_eq!(rows[0].counts, "8 rows | 4 new | 2 known | 1 skipped | 1 errors");
+        assert_eq!(
+            rows[0].counts,
+            "8 rows | 4 new | 2 known | 1 skipped | 1 errors"
+        );
         assert!(!rows[0].failed);
         assert_eq!(rows[0].message, "");
         assert_eq!(rows[1].name, "junk.csv");

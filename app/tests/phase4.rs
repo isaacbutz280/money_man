@@ -40,17 +40,17 @@ fn v2_account_json_with_undo(
 
 fn open_empty_account(dir: &Path) -> Account {
     let path = dir.join("acc.json");
-    std::fs::write(
-        &path,
-        v2_account_json_with_undo("{}", "{}", "[]", "[]"),
-    )
-    .expect("write account");
+    std::fs::write(&path, v2_account_json_with_undo("{}", "{}", "[]", "[]"))
+        .expect("write account");
     Account::open(path).expect("open empty account")
 }
 
 fn assert_clean(acc: &Account) {
     let report = app::validation::validate_account(acc);
-    assert!(report.is_clean(), "account must be validation-clean: {report}");
+    assert!(
+        report.is_clean(),
+        "account must be validation-clean: {report}"
+    );
 }
 
 fn account_with_envelopes(dir: &Path, envelopes: &[(&str, i64)]) -> Account {
@@ -113,7 +113,9 @@ fn bank_tx_json(date: &str, desc: &str, amount_minor: i64, allocations: &str) ->
 }
 
 /// The single entry on the stack as an `Assignment` (panics otherwise).
-fn last_assignment(acc: &Account) -> (
+fn last_assignment(
+    acc: &Account,
+) -> (
     String,
     Option<TxState>,
     Option<TxState>,
@@ -168,15 +170,8 @@ fn undo_entry_records_state_and_note_for_single_assignment() {
     .expect("assign");
 
     assert_eq!(acc.tx_state(&id), Some(TxState::Assigned));
-    let (
-        tx,
-        before_state,
-        after_state,
-        before_allocs,
-        after_allocs,
-        before_note,
-        after_note,
-    ) = last_assignment(&acc);
+    let (tx, before_state, after_state, before_allocs, after_allocs, before_note, after_note) =
+        last_assignment(&acc);
     assert_eq!(tx, id);
     assert_eq!(before_state, Some(TxState::Pending));
     assert_eq!(after_state, Some(TxState::Assigned));
@@ -213,16 +208,13 @@ fn undo_entry_records_split_allocations() {
     )
     .expect("split");
 
-    let (tx, before_state, after_state, before_allocs, after_allocs, _, _) =
-        last_assignment(&acc);
+    let (tx, before_state, after_state, before_allocs, after_allocs, _, _) = last_assignment(&acc);
     assert_eq!(tx, id);
     assert_eq!(before_state, Some(TxState::Pending));
     assert_eq!(after_state, Some(TxState::Assigned));
     assert!(before_allocs.is_empty());
     assert_eq!(after_allocs.len(), 3);
-    let sum: Money = after_allocs
-        .values()
-        .fold(Money::ZERO, |acc, a| acc + *a);
+    let sum: Money = after_allocs.values().fold(Money::ZERO, |acc, a| acc + *a);
     assert_eq!(sum, Money::from_minor_units(-900));
     for env in ["food", "fun", "bills"] {
         assert_eq!(
@@ -276,7 +268,8 @@ fn undo_entry_captures_notes_around_assignment() {
         &["01/15/2024,ONE,-1.00", "01/16/2024,TWO,-2.00"],
     );
     // Tx one: pre-existing note, assignment leaves the note untouched.
-    acc.set_note(&ids[0], Some("old note".to_string())).expect("note");
+    acc.set_note(&ids[0], Some("old note".to_string()))
+        .expect("note");
     acc.assign_transaction_v2(
         &ids[0],
         AssignSpec::Even(vec!["groceries".into()]),
@@ -290,7 +283,8 @@ fn undo_entry_captures_notes_around_assignment() {
     assert_eq!(after_note.as_deref(), Some("old note"));
 
     // Tx two: pre-existing note replaced by the assignment note.
-    acc.set_note(&ids[1], Some("old two".to_string())).expect("note");
+    acc.set_note(&ids[1], Some("old two".to_string()))
+        .expect("note");
     acc.assign_transaction_v2(
         &ids[1],
         AssignSpec::Even(vec!["groceries".into()]),
@@ -387,7 +381,12 @@ fn validation_catches_undo_unknown_transaction() {
         r#""{id}":{{"type":"bank","date":"2024-01-15","description":"Real Tx","amount_minor":-500,"note":null,"allocations":{{"groceries":{{"amount_minor":-500,"assigned_by":null,"assigned_at":null}}}}}}"#
     );
     let undo = r#"{"kind":"assignment","transaction_id":"bank:v1:0000ghost","performed_by":null,"performed_at":"2024-01-16T00:00:00+00:00","before_state":"pending","after_state":"assigned","before_allocations":{},"after_allocations":{"groceries":-500},"before_note":null,"after_note":null}"#;
-    assert_undo_entry_rejected(&envelopes, &format!("{{{tx}}}"), undo, "undo_unknown_transaction");
+    assert_undo_entry_rejected(
+        &envelopes,
+        &format!("{{{tx}}}"),
+        undo,
+        "undo_unknown_transaction",
+    );
 }
 
 #[test]
@@ -404,7 +403,12 @@ fn validation_catches_undo_unknown_envelope() {
     let undo = format!(
         r#"{{"kind":"assignment","transaction_id":{id:?},"performed_by":null,"performed_at":"2024-01-16T00:00:00+00:00","before_state":"pending","after_state":"assigned","before_allocations":{{}},"after_allocations":{{"ghost-envelope":-500}},"before_note":null,"after_note":null}}"#
     );
-    assert_undo_entry_rejected(&envelopes, &format!("{{{tx}}}"), &undo, "undo_unknown_envelope");
+    assert_undo_entry_rejected(
+        &envelopes,
+        &format!("{{{tx}}}"),
+        &undo,
+        "undo_unknown_envelope",
+    );
 }
 
 #[test]
@@ -468,14 +472,24 @@ fn tx_state_derives_pending_assigned_ignored() {
         &mut acc,
         &dir,
         "a.csv",
-        &["01/15/2024,A,-1.00", "01/16/2024,B,-2.00", "01/17/2024,C,-3.00"],
+        &[
+            "01/15/2024,A,-1.00",
+            "01/16/2024,B,-2.00",
+            "01/17/2024,C,-3.00",
+        ],
     );
     assert_eq!(acc.tx_state(&ids[0]), Some(TxState::Pending));
     assert_eq!(acc.tx_state(&ids[1]), Some(TxState::Pending));
     assert_eq!(acc.tx_state(&ids[2]), Some(TxState::Pending));
 
-    acc.assign_transaction_v2(&ids[0], AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("assign");
+    acc.assign_transaction_v2(
+        &ids[0],
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("assign");
     assert_eq!(acc.tx_state(&ids[0]), Some(TxState::Assigned));
 
     acc.assign_transaction_v2(&ids[1], AssignSpec::Ignore, None, None, now_utc())
@@ -527,7 +541,13 @@ fn assigned_account_with_entry(
     let tx = format!(
         r#""{id}":{{"type":"bank","date":"2024-01-15","description":"{desc}","amount_minor":{amount_minor},"note":null,"allocations":{alloc_json}}}"#
     );
-    let acc = open_json_account(dir, &envelopes, &format!("{{{tx}}}"), "[]", &format!("[{undo_entry}]"));
+    let acc = open_json_account(
+        dir,
+        &envelopes,
+        &format!("{{{tx}}}"),
+        "[]",
+        &format!("[{undo_entry}]"),
+    );
     let _ = tag;
     (acc, id, "groceries".to_string())
 }
@@ -540,7 +560,11 @@ fn undo_initial_single_assignment_restores_pending_and_envelope() {
         &mut acc,
         &dir,
         "a.csv",
-        &["01/15/2024,OLD,-1.00", "01/16/2024,MID,-10.00", "01/17/2024,NEW,-2.00"],
+        &[
+            "01/15/2024,OLD,-1.00",
+            "01/16/2024,MID,-10.00",
+            "01/17/2024,NEW,-2.00",
+        ],
     );
     let mid = ids[1].clone();
     let before = snapshot(&acc);
@@ -553,7 +577,11 @@ fn undo_initial_single_assignment_restores_pending_and_envelope() {
         now_utc(),
     )
     .expect("assign");
-    let env = acc.get_portfolio().view_vopes().get("groceries").expect("env");
+    let env = acc
+        .get_portfolio()
+        .view_vopes()
+        .get("groceries")
+        .expect("env");
     assert_eq!(env.actual_amount, Money::from_minor_units(-1000));
     assert_eq!(env.transaction_ids, vec![mid.clone()]);
 
@@ -565,7 +593,11 @@ fn undo_initial_single_assignment_restores_pending_and_envelope() {
     assert_eq!(acc.pending_ids(), &ids);
     assert_eq!(acc.tx_state(&mid), Some(TxState::Pending));
     assert!(bank_allocs(&acc, &mid).is_empty());
-    let env = acc.get_portfolio().view_vopes().get("groceries").expect("env");
+    let env = acc
+        .get_portfolio()
+        .view_vopes()
+        .get("groceries")
+        .expect("env");
     assert_eq!(env.actual_amount, Money::ZERO);
     assert!(env.transaction_ids.is_empty());
     assert!(acc.get_portfolio().view_undo_stack().is_empty());
@@ -649,19 +681,33 @@ fn undo_is_delta_based_with_manual_balance_adjustment() {
         -1000,
         -13345,
         alloc,
-        &entry.replace("\"TX\"", &format!("{:?}", app::fingerprint::transaction_id(
-            chrono::NaiveDate::from_ymd_opt(2024, 1, 15).expect("date"),
-            "Adjusted",
-            Money::from_minor_units(-1000),
-        ))),
+        &entry.replace(
+            "\"TX\"",
+            &format!(
+                "{:?}",
+                app::fingerprint::transaction_id(
+                    chrono::NaiveDate::from_ymd_opt(2024, 1, 15).expect("date"),
+                    "Adjusted",
+                    Money::from_minor_units(-1000),
+                )
+            ),
+        ),
     );
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::from_minor_units(-13345)
     );
     acc.undo_last().expect("undo");
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::from_minor_units(-12345)
     );
     assert_eq!(acc.tx_state(&id), Some(TxState::Pending));
@@ -687,11 +733,21 @@ fn undo_stale_when_allocations_changed_leaves_account_untouched() {
     let entry = format!(
         r#"{{"kind":"assignment","transaction_id":{id:?},"performed_by":null,"performed_at":"2024-01-16T00:00:00+00:00","before_state":"pending","after_state":"assigned","before_allocations":{{}},"after_allocations":{{"groceries":-1000}},"before_note":null,"after_note":null}}"#
     );
-    let mut acc = open_json_account(&dir, &envelopes, &format!("{{{tx}}}"), "[]", &format!("[{entry}]"));
+    let mut acc = open_json_account(
+        &dir,
+        &envelopes,
+        &format!("{{{tx}}}"),
+        "[]",
+        &format!("[{entry}]"),
+    );
     let before = snapshot(&acc);
     let err = acc.undo_last().expect_err("stale undo must fail");
     assert_eq!(err, app::undo::UndoError::StaleUndo);
-    assert_eq!(snapshot(&acc), before, "stale undo must not change anything");
+    assert_eq!(
+        snapshot(&acc),
+        before,
+        "stale undo must not change anything"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -722,7 +778,13 @@ fn undo_old_format_entry_is_unsupported_and_changes_nothing() {
     let entry = format!(
         r#"{{"kind":"assignment","transaction_id":{id:?},"performed_by":null,"performed_at":"2024-01-16T00:00:00+00:00","before_allocations":{{}},"after_allocations":{{"groceries":-500}}}}"#
     );
-    let mut acc = open_json_account(&dir, &envelopes, &format!("{{{tx}}}"), "[]", &format!("[{entry}]"));
+    let mut acc = open_json_account(
+        &dir,
+        &envelopes,
+        &format!("{{{tx}}}"),
+        "[]",
+        &format!("[{entry}]"),
+    );
     let before = snapshot(&acc);
     let err = acc.undo_last().expect_err("old entry must be unsupported");
     assert_eq!(err, app::undo::UndoError::UnsupportedEntry);
@@ -740,7 +802,11 @@ fn undo_note_restoration_rules() {
         &mut acc,
         &dir,
         "a.csv",
-        &["01/15/2024,ONE,-1.00", "01/16/2024,TWO,-2.00", "01/17/2024,THREE,-3.00"],
+        &[
+            "01/15/2024,ONE,-1.00",
+            "01/16/2024,TWO,-2.00",
+            "01/17/2024,THREE,-3.00",
+        ],
     );
 
     // (a) note set by the assignment is restored to the before note (none).
@@ -765,12 +831,14 @@ fn undo_note_restoration_rules() {
         now_utc(),
     )
     .expect("assign b");
-    acc.set_note(&ids[1], Some("edited".to_string())).expect("edit note");
+    acc.set_note(&ids[1], Some("edited".to_string()))
+        .expect("edit note");
     acc.undo_last().expect("undo b");
     assert_eq!(bank_note(&acc, &ids[1]).as_deref(), Some("edited"));
 
     // (c) current note still equals after_note -> restored to before_note.
-    acc.set_note(&ids[2], Some("pre".to_string())).expect("pre note");
+    acc.set_note(&ids[2], Some("pre".to_string()))
+        .expect("pre note");
     acc.assign_transaction_v2(
         &ids[2],
         AssignSpec::Even(vec!["groceries".into()]),
@@ -796,10 +864,22 @@ fn undo_follows_lifo_across_two_assignments() {
         "a.csv",
         &["01/15/2024,A,-1.00", "01/16/2024,B,-2.00"],
     );
-    acc.assign_transaction_v2(&ids[0], AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("assign A");
-    acc.assign_transaction_v2(&ids[1], AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("assign B");
+    acc.assign_transaction_v2(
+        &ids[0],
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("assign A");
+    acc.assign_transaction_v2(
+        &ids[1],
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("assign B");
     // peek shows the most recent (B) first.
     let peek = acc.peek_undo().expect("peek");
     assert_eq!(peek.transaction_id, ids[1]);
@@ -813,7 +893,11 @@ fn undo_follows_lifo_across_two_assignments() {
     assert_eq!(out2.transaction_id, ids[0]);
     assert_eq!(acc.tx_state(&ids[0]), Some(TxState::Pending));
     assert!(acc.get_portfolio().view_undo_stack().is_empty());
-    let env = acc.get_portfolio().view_vopes().get("groceries").expect("env");
+    let env = acc
+        .get_portfolio()
+        .view_vopes()
+        .get("groceries")
+        .expect("env");
     assert_eq!(env.actual_amount, Money::ZERO);
     assert!(env.transaction_ids.is_empty());
     assert_clean(&acc);
@@ -826,8 +910,14 @@ fn undo_stack_persists_and_round_trips_through_save_open() {
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0)]);
     let ids = import_lines(&mut acc, &dir, "a.csv", &["01/15/2024,P,-5.00"]);
     let id = ids[0].clone();
-    acc.assign_transaction_v2(&id, AssignSpec::Even(vec!["groceries".into()]), None, Some("keep".to_string()), now_utc())
-        .expect("assign");
+    acc.assign_transaction_v2(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        Some("keep".to_string()),
+        now_utc(),
+    )
+    .expect("assign");
     acc.save().expect("save");
 
     // Reopen: the stack (and the assignment) survived.
@@ -873,7 +963,11 @@ fn peek_undo_summarizes_top_entry() {
     assert_eq!(peek.state_before, Some(TxState::Pending));
     assert_eq!(peek.state_after, Some(TxState::Assigned));
     assert_eq!(peek.performed_by.as_deref(), Some("u1"));
-    let names: Vec<&str> = peek.envelopes_after.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = peek
+        .envelopes_after
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
     assert_eq!(names, vec!["Food", "Fun"]);
     // -900 weighted 2:1 -> -600 / -300.
     assert_eq!(peek.envelopes_after[0].1, Money::from_minor_units(-600));
@@ -893,8 +987,14 @@ fn reassign_moves_allocation_between_envelopes() {
     let id = ids[0].clone();
     acc.add_user("u1", "u1", "U One").expect("user");
 
-    acc.assign_transaction_v2(&id, AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("initial assign");
+    acc.assign_transaction_v2(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("initial assign");
     let out = acc
         .reassign_transaction(
             &id,
@@ -904,11 +1004,18 @@ fn reassign_moves_allocation_between_envelopes() {
             now_utc(),
         )
         .expect("reassign");
-    assert_eq!(out.allocations, vec![("fun".to_string(), Money::from_minor_units(-1000))]);
+    assert_eq!(
+        out.allocations,
+        vec![("fun".to_string(), Money::from_minor_units(-1000))]
+    );
     assert!(!out.ignored);
 
     // Old envelope fully reverted, new envelope carries the share.
-    let g = acc.get_portfolio().view_vopes().get("groceries").expect("env");
+    let g = acc
+        .get_portfolio()
+        .view_vopes()
+        .get("groceries")
+        .expect("env");
     assert_eq!(g.actual_amount, Money::ZERO);
     assert!(g.transaction_ids.is_empty());
     let f = acc.get_portfolio().view_vopes().get("fun").expect("env");
@@ -925,21 +1032,31 @@ fn reassign_moves_allocation_between_envelopes() {
     assert_eq!(tid, id);
     assert_eq!(bs, Some(TxState::Assigned));
     assert_eq!(as_, Some(TxState::Assigned));
-    assert_eq!(before.get("groceries"), Some(&Money::from_minor_units(-1000)));
+    assert_eq!(
+        before.get("groceries"),
+        Some(&Money::from_minor_units(-1000))
+    );
     assert_eq!(after.get("fun"), Some(&Money::from_minor_units(-1000)));
     assert_clean(&acc);
 
     // Undo restores the groceries allocation (without attribution).
     acc.undo_last().expect("undo reassign");
     assert_eq!(acc.tx_state(&id), Some(TxState::Assigned));
-    let g = acc.get_portfolio().view_vopes().get("groceries").expect("env");
+    let g = acc
+        .get_portfolio()
+        .view_vopes()
+        .get("groceries")
+        .expect("env");
     assert_eq!(g.actual_amount, Money::from_minor_units(-1000));
     assert_eq!(g.transaction_ids, vec![id.clone()]);
     let f = acc.get_portfolio().view_vopes().get("fun").expect("env");
     assert_eq!(f.actual_amount, Money::ZERO);
     assert!(f.transaction_ids.is_empty());
     let allocs = bank_allocs(&acc, &id);
-    assert_eq!(allocs.get("groceries").expect("groceries").assigned_by, None);
+    assert_eq!(
+        allocs.get("groceries").expect("groceries").assigned_by,
+        None
+    );
     assert_clean(&acc);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -955,13 +1072,23 @@ fn reassign_round_trips_between_assigned_and_ignored() {
     acc.assign_transaction_v2(&id, AssignSpec::Ignore, None, None, now_utc())
         .expect("ignore");
     // ignored -> assigned
-    acc.reassign_transaction(&id, AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("reassign to groceries");
+    acc.reassign_transaction(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("reassign to groceries");
     assert_eq!(acc.tx_state(&id), Some(TxState::Assigned));
     assert!(acc.get_portfolio().view_ignore().transaction_ids.is_empty());
     assert_eq!(acc.get_portfolio().view_ignore().actual_amount, Money::ZERO);
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::from_minor_units(-400)
     );
     // assigned -> ignored again
@@ -973,7 +1100,11 @@ fn reassign_round_trips_between_assigned_and_ignored() {
     assert_eq!(ignore.actual_amount, Money::from_minor_units(-400));
     assert!(bank_allocs(&acc, &id).is_empty());
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::ZERO
     );
     assert_clean(&acc);
@@ -982,12 +1113,18 @@ fn reassign_round_trips_between_assigned_and_ignored() {
     acc.undo_last().expect("undo 1");
     assert_eq!(acc.tx_state(&id), Some(TxState::Assigned));
     assert_eq!(
-        bank_allocs(&acc, &id).get("groceries").expect("alloc").amount,
+        bank_allocs(&acc, &id)
+            .get("groceries")
+            .expect("alloc")
+            .amount,
         Money::from_minor_units(-400)
     );
     acc.undo_last().expect("undo 2");
     assert_eq!(acc.tx_state(&id), Some(TxState::Ignored));
-    assert_eq!(acc.get_portfolio().view_ignore().transaction_ids, vec![id.clone()]);
+    assert_eq!(
+        acc.get_portfolio().view_ignore().transaction_ids,
+        vec![id.clone()]
+    );
     acc.undo_last().expect("undo 3");
     assert_eq!(acc.tx_state(&id), Some(TxState::Pending));
     assert!(acc.get_portfolio().view_ignore().transaction_ids.is_empty());
@@ -1012,11 +1149,17 @@ fn unassign_returns_to_pending_and_undo_restores_assignment() {
     .expect("assign");
     // -600 over 1:2 -> -200 / -400.
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::from_minor_units(-200)
     );
 
-    let out = acc.unassign_transaction(&id, None, now_utc()).expect("unassign");
+    let out = acc
+        .unassign_transaction(&id, None, now_utc())
+        .expect("unassign");
     assert_eq!(out.transaction_id, id);
     assert!(out.allocations.is_empty());
     assert!(!out.ignored);
@@ -1033,7 +1176,10 @@ fn unassign_returns_to_pending_and_undo_restores_assignment() {
     assert_eq!(tid, id);
     assert_eq!(bs, Some(TxState::Assigned));
     assert_eq!(as_, Some(TxState::Pending));
-    assert_eq!(before.get("groceries"), Some(&Money::from_minor_units(-200)));
+    assert_eq!(
+        before.get("groceries"),
+        Some(&Money::from_minor_units(-200))
+    );
     assert_eq!(before.get("fun"), Some(&Money::from_minor_units(-400)));
     assert!(after.is_empty());
     assert_clean(&acc);
@@ -1042,14 +1188,28 @@ fn unassign_returns_to_pending_and_undo_restores_assignment() {
     assert_eq!(acc.tx_state(&id), Some(TxState::Assigned));
     assert!(acc.pending_ids().is_empty());
     let allocs = bank_allocs(&acc, &id);
-    assert_eq!(allocs.get("groceries").expect("g").amount, Money::from_minor_units(-200));
-    assert_eq!(allocs.get("fun").expect("f").amount, Money::from_minor_units(-400));
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").transaction_ids,
+        allocs.get("groceries").expect("g").amount,
+        Money::from_minor_units(-200)
+    );
+    assert_eq!(
+        allocs.get("fun").expect("f").amount,
+        Money::from_minor_units(-400)
+    );
+    assert_eq!(
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .transaction_ids,
         vec![id.clone()]
     );
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("fun").expect("env").transaction_ids,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("fun")
+            .expect("env")
+            .transaction_ids,
         vec![id.clone()]
     );
     assert_clean(&acc);
@@ -1064,7 +1224,8 @@ fn unassign_from_ignore_empties_ignore_bucket() {
     let id = ids[0].clone();
     acc.assign_transaction_v2(&id, AssignSpec::Ignore, None, None, now_utc())
         .expect("ignore");
-    acc.unassign_transaction(&id, None, now_utc()).expect("unassign");
+    acc.unassign_transaction(&id, None, now_utc())
+        .expect("unassign");
     assert_eq!(acc.pending_ids(), &[id.clone()]);
     let ignore = acc.get_portfolio().view_ignore();
     assert_eq!(ignore.actual_amount, Money::ZERO);
@@ -1074,7 +1235,10 @@ fn unassign_from_ignore_empties_ignore_bucket() {
     // Undo returns it to the ignore bucket.
     acc.undo_last().expect("undo");
     assert_eq!(acc.tx_state(&id), Some(TxState::Ignored));
-    assert_eq!(acc.get_portfolio().view_ignore().transaction_ids, vec![id.clone()]);
+    assert_eq!(
+        acc.get_portfolio().view_ignore().transaction_ids,
+        vec![id.clone()]
+    );
     assert!(acc.pending_ids().is_empty());
     assert_clean(&acc);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1088,7 +1252,11 @@ fn reassign_note_rules() {
         &mut acc,
         &dir,
         "a.csv",
-        &["01/15/2024,N1,-1.00", "01/16/2024,N2,-2.00", "01/17/2024,N3,-3.00"],
+        &[
+            "01/15/2024,N1,-1.00",
+            "01/16/2024,N2,-2.00",
+            "01/17/2024,N3,-3.00",
+        ],
     );
     // Assign each with a note, then reassign with the three note modes.
     for (i, note) in [Some("keep".to_string()), Some("clear".to_string()), None]
@@ -1105,16 +1273,34 @@ fn reassign_note_rules() {
         .expect("assign");
     }
     // (a) None leaves the note unchanged.
-    acc.reassign_transaction(&ids[0], AssignSpec::Even(vec!["fun".into()]), None, None, now_utc())
-        .expect("reassign a");
+    acc.reassign_transaction(
+        &ids[0],
+        AssignSpec::Even(vec!["fun".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("reassign a");
     assert_eq!(bank_note(&acc, &ids[0]).as_deref(), Some("keep"));
     // (b) Some("") clears to None.
-    acc.reassign_transaction(&ids[1], AssignSpec::Even(vec!["fun".into()]), None, Some("".to_string()), now_utc())
-        .expect("reassign b");
+    acc.reassign_transaction(
+        &ids[1],
+        AssignSpec::Even(vec!["fun".into()]),
+        None,
+        Some("".to_string()),
+        now_utc(),
+    )
+    .expect("reassign b");
     assert_eq!(bank_note(&acc, &ids[1]), None);
     // (c) Some("text") sets.
-    acc.reassign_transaction(&ids[2], AssignSpec::Even(vec!["fun".into()]), None, Some("fresh".to_string()), now_utc())
-        .expect("reassign c");
+    acc.reassign_transaction(
+        &ids[2],
+        AssignSpec::Even(vec!["fun".into()]),
+        None,
+        Some("fresh".to_string()),
+        now_utc(),
+    )
+    .expect("reassign c");
     assert_eq!(bank_note(&acc, &ids[2]).as_deref(), Some("fresh"));
     // The undo entries recorded the note transitions.
     let (_, _, _, _, _, bn, an) = last_assignment(&acc);
@@ -1134,31 +1320,81 @@ fn reassign_and_unassign_reject_wrong_states_and_bad_inputs() {
 
     // Pending transaction: NotAssigned for both editors; nothing changes.
     let err = acc
-        .reassign_transaction(&id, AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
+        .reassign_transaction(
+            &id,
+            AssignSpec::Even(vec!["groceries".into()]),
+            None,
+            None,
+            now_utc(),
+        )
         .expect_err("reassign on pending must fail");
     assert_eq!(err, app::assign::AssignError::NotAssigned(id.clone()));
-    let err = acc.unassign_transaction(&id, None, now_utc()).expect_err("unassign on pending must fail");
+    let err = acc
+        .unassign_transaction(&id, None, now_utc())
+        .expect_err("unassign on pending must fail");
     assert_eq!(err, app::assign::AssignError::NotAssigned(id.clone()));
     // Unknown transaction.
     let err = acc
-        .reassign_transaction("bank:v1:unknown", AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
+        .reassign_transaction(
+            "bank:v1:unknown",
+            AssignSpec::Even(vec!["groceries".into()]),
+            None,
+            None,
+            now_utc(),
+        )
         .expect_err("unknown tx must fail");
-    assert_eq!(err, app::assign::AssignError::UnknownTransaction("bank:v1:unknown".to_string()));
-    let err = acc.unassign_transaction("bank:v1:unknown", None, now_utc()).expect_err("unknown tx must fail");
-    assert_eq!(err, app::assign::AssignError::UnknownTransaction("bank:v1:unknown".to_string()));
-    assert_eq!(snapshot(&acc), pending_snap, "state rejections changed nothing");
+    assert_eq!(
+        err,
+        app::assign::AssignError::UnknownTransaction("bank:v1:unknown".to_string())
+    );
+    let err = acc
+        .unassign_transaction("bank:v1:unknown", None, now_utc())
+        .expect_err("unknown tx must fail");
+    assert_eq!(
+        err,
+        app::assign::AssignError::UnknownTransaction("bank:v1:unknown".to_string())
+    );
+    assert_eq!(
+        snapshot(&acc),
+        pending_snap,
+        "state rejections changed nothing"
+    );
 
     // Unknown user on an assigned transaction; nothing changes.
-    acc.assign_transaction_v2(&id, AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("assign");
+    acc.assign_transaction_v2(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("assign");
     let assigned_snap = snapshot(&acc);
     let err = acc
-        .reassign_transaction(&id, AssignSpec::Even(vec!["groceries".into()]), Some("ghost"), None, now_utc())
+        .reassign_transaction(
+            &id,
+            AssignSpec::Even(vec!["groceries".into()]),
+            Some("ghost"),
+            None,
+            now_utc(),
+        )
         .expect_err("unknown user must fail");
-    assert_eq!(err, app::assign::AssignError::UnknownUser("ghost".to_string()));
-    let err = acc.unassign_transaction(&id, Some("ghost"), now_utc()).expect_err("unknown user must fail");
-    assert_eq!(err, app::assign::AssignError::UnknownUser("ghost".to_string()));
-    assert_eq!(snapshot(&acc), assigned_snap, "user rejections changed nothing");
+    assert_eq!(
+        err,
+        app::assign::AssignError::UnknownUser("ghost".to_string())
+    );
+    let err = acc
+        .unassign_transaction(&id, Some("ghost"), now_utc())
+        .expect_err("unknown user must fail");
+    assert_eq!(
+        err,
+        app::assign::AssignError::UnknownUser("ghost".to_string())
+    );
+    assert_eq!(
+        snapshot(&acc),
+        assigned_snap,
+        "user rejections changed nothing"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1168,8 +1404,14 @@ fn reassign_reuses_share_validation_errors() {
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0), ("Fun", 0)]);
     let ids = import_lines(&mut acc, &dir, "a.csv", &["01/15/2024,SPEC,-5.00"]);
     let id = ids[0].clone();
-    acc.assign_transaction_v2(&id, AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("assign");
+    acc.assign_transaction_v2(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("assign");
 
     // Empty selection.
     let err = acc
@@ -1209,9 +1451,18 @@ fn reassign_reuses_share_validation_errors() {
     );
     // Unknown envelope.
     let err = acc
-        .reassign_transaction(&id, AssignSpec::Even(vec!["missing".into()]), None, None, now_utc())
+        .reassign_transaction(
+            &id,
+            AssignSpec::Even(vec!["missing".into()]),
+            None,
+            None,
+            now_utc(),
+        )
         .expect_err("unknown envelope must fail");
-    assert_eq!(err, app::assign::AssignError::UnknownEnvelope("missing".to_string()));
+    assert_eq!(
+        err,
+        app::assign::AssignError::UnknownEnvelope("missing".to_string())
+    );
     // Nothing changed: still assigned to groceries only.
     let allocs = bank_allocs(&acc, &id);
     assert_eq!(allocs.len(), 1);
@@ -1226,8 +1477,14 @@ fn undo_stack_stays_capped_at_50_with_reassign() {
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0), ("Fun", 0)]);
     let ids = import_lines(&mut acc, &dir, "a.csv", &["01/15/2024,CAP,-1.00"]);
     let id = ids[0].clone();
-    acc.assign_transaction_v2(&id, AssignSpec::Even(vec!["groceries".into()]), None, None, now_utc())
-        .expect("assign");
+    acc.assign_transaction_v2(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        None,
+        now_utc(),
+    )
+    .expect("assign");
     for i in 0..55 {
         let env = if i % 2 == 0 { "fun" } else { "groceries" };
         acc.reassign_transaction(
@@ -1251,26 +1508,50 @@ fn reassign_persists_and_round_trips_through_save_open() {
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0), ("Fun", 0)]);
     let ids = import_lines(&mut acc, &dir, "a.csv", &["01/15/2024,PERSIST,-8.00"]);
     let id = ids[0].clone();
-    acc.assign_transaction_v2(&id, AssignSpec::Even(vec!["groceries".into()]), None, Some("orig".to_string()), now_utc())
-        .expect("assign");
-    acc.reassign_transaction(&id, AssignSpec::Even(vec!["fun".into()]), None, Some("moved".to_string()), now_utc())
-        .expect("reassign");
+    acc.assign_transaction_v2(
+        &id,
+        AssignSpec::Even(vec!["groceries".into()]),
+        None,
+        Some("orig".to_string()),
+        now_utc(),
+    )
+    .expect("assign");
+    acc.reassign_transaction(
+        &id,
+        AssignSpec::Even(vec!["fun".into()]),
+        None,
+        Some("moved".to_string()),
+        now_utc(),
+    )
+    .expect("reassign");
     acc.save().expect("save");
     let mut acc = Account::open(dir.join("acc.json")).expect("reopen");
     assert_eq!(acc.tx_state(&id), Some(TxState::Assigned));
     assert_eq!(bank_note(&acc, &id).as_deref(), Some("moved"));
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("fun").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("fun")
+            .expect("env")
+            .actual_amount,
         Money::from_minor_units(-800)
     );
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::ZERO
     );
     // Undo after reopen restores groceries and the pre-reassign note.
     acc.undo_last().expect("undo after reopen");
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").expect("env").actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .expect("env")
+            .actual_amount,
         Money::from_minor_units(-800)
     );
     assert_eq!(bank_note(&acc, &id).as_deref(), Some("orig"));
@@ -1505,22 +1786,34 @@ fn deterministic_lcg_stress_import_assign_edit_undo() {
             }
             4 => {
                 // Reassign (any of the four plan kinds).
-                let id =
-                    assigned_or_ignored[lcg.range(0, (assigned_or_ignored.len() - 1) as i64) as usize]
-                        .clone();
+                let id = assigned_or_ignored
+                    [lcg.range(0, (assigned_or_ignored.len() - 1) as i64) as usize]
+                    .clone();
                 let sub = (lcg.next_u64() % 4) as i64;
                 let k = 1 + lcg.range(0, 2) as usize;
                 let envs = pick_envelopes(&mut lcg, &POOL, k);
                 match sub {
                     0 => {
-                        acc.reassign_transaction(&id, AssignSpec::Even(envs), None, None, now_utc())
-                            .expect("reassign even");
+                        acc.reassign_transaction(
+                            &id,
+                            AssignSpec::Even(envs),
+                            None,
+                            None,
+                            now_utc(),
+                        )
+                        .expect("reassign even");
                     }
                     1 => {
                         let pairs: Vec<(String, u64)> =
                             envs.iter().map(|e| (e.clone(), 2)).collect();
-                        acc.reassign_transaction(&id, AssignSpec::Weighted(pairs), None, None, now_utc())
-                            .expect("reassign weighted");
+                        acc.reassign_transaction(
+                            &id,
+                            AssignSpec::Weighted(pairs),
+                            None,
+                            None,
+                            now_utc(),
+                        )
+                        .expect("reassign weighted");
                     }
                     2 => {
                         let parts = split_amount(amounts[&id], k, &mut lcg);
@@ -1529,8 +1822,14 @@ fn deterministic_lcg_stress_import_assign_edit_undo() {
                             .zip(parts.into_iter())
                             .map(|(e, p)| (e, Money::from_minor_units(p)))
                             .collect();
-                        acc.reassign_transaction(&id, AssignSpec::Amounts(pairs), None, None, now_utc())
-                            .expect("reassign amounts");
+                        acc.reassign_transaction(
+                            &id,
+                            AssignSpec::Amounts(pairs),
+                            None,
+                            None,
+                            now_utc(),
+                        )
+                        .expect("reassign amounts");
                     }
                     _ => {
                         acc.reassign_transaction(&id, AssignSpec::Ignore, None, None, now_utc())
@@ -1540,10 +1839,11 @@ fn deterministic_lcg_stress_import_assign_edit_undo() {
             }
             5 => {
                 // Unassign.
-                let id =
-                    assigned_or_ignored[lcg.range(0, (assigned_or_ignored.len() - 1) as i64) as usize]
-                        .clone();
-                acc.unassign_transaction(&id, None, now_utc()).expect("unassign");
+                let id = assigned_or_ignored
+                    [lcg.range(0, (assigned_or_ignored.len() - 1) as i64) as usize]
+                    .clone();
+                acc.unassign_transaction(&id, None, now_utc())
+                    .expect("unassign");
             }
             6 => {
                 // Note change (some set, some cleared).

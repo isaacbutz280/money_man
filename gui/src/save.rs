@@ -28,7 +28,8 @@ pub fn save_account(
             }
         }
     }
-    acc.save().map_err(|e| format!("could not save the account: {e}"))
+    acc.save()
+        .map_err(|e| format!("could not save the account: {e}"))
 }
 
 #[cfg(test)]

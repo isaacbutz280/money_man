@@ -512,7 +512,10 @@ mod tests {
         assert_eq!(Money::parse("-$.99").unwrap(), Money::from_minor_units(-99));
         // Identical to their zero-padded twins.
         assert_eq!(Money::parse(".11").unwrap(), Money::parse("0.11").unwrap());
-        assert_eq!(Money::parse("-.50").unwrap(), Money::parse("-0.50").unwrap());
+        assert_eq!(
+            Money::parse("-.50").unwrap(),
+            Money::parse("-0.50").unwrap()
+        );
     }
 
     #[test]

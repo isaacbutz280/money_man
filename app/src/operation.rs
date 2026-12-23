@@ -52,9 +52,18 @@ mod tests {
             OperationError::UnknownEnvelope("groceries".to_string()).to_string(),
             "unknown envelope \"groceries\""
         );
-        assert_eq!(OperationError::SameEnvelope.to_string(), "transfer endpoints must differ");
-        assert_eq!(OperationError::NonPositiveAmount.to_string(), "transfer amount must be positive");
-        assert_eq!(OperationError::ZeroDelta.to_string(), "adjustment delta must be non-zero");
+        assert_eq!(
+            OperationError::SameEnvelope.to_string(),
+            "transfer endpoints must differ"
+        );
+        assert_eq!(
+            OperationError::NonPositiveAmount.to_string(),
+            "transfer amount must be positive"
+        );
+        assert_eq!(
+            OperationError::ZeroDelta.to_string(),
+            "adjustment delta must be non-zero"
+        );
         assert_eq!(
             OperationError::UnknownUser("bob".to_string()).to_string(),
             "unknown user \"bob\""

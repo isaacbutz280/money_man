@@ -10,13 +10,13 @@ mod assign_model;
 mod import_report;
 // Pure dialog models and history rendering (Phase 6c step 1), unit tested
 // and wired into the Envelopes screen (step 2) and dialogs (step 3).
-mod transfer_model;
 mod adjust_model;
 mod envelope_form;
 mod envelopes;
 mod history_cache;
 mod history_text;
 mod home;
+mod transfer_model;
 
 // Another similar override to the egui::App
 trait AccDisp {

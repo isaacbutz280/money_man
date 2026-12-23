@@ -139,7 +139,10 @@ fn adjustment_json(
 
 fn assert_clean(acc: &Account) {
     let report = app::validation::validate_account(acc);
-    assert!(report.is_clean(), "account must be validation-clean: {report}");
+    assert!(
+        report.is_clean(),
+        "account must be validation-clean: {report}"
+    );
 }
 
 /// Serialized form used for byte-identical comparisons on refused ops.
@@ -148,10 +151,7 @@ fn serialize(acc: &Account) -> String {
 }
 
 fn empty_account(dir: &Path) -> Account {
-    open_ok(
-        dir,
-        &account_json("{}", "{}", "{}", "[]"),
-    )
+    open_ok(dir, &account_json("{}", "{}", "{}", "[]"))
 }
 
 const THREE_USERS: &str = r#"{"alice":{"username":"alice","display_name":"Alice A"},"bob":{"username":"bob","display_name":""},"carol":{"username":"","display_name":""}}"#;
@@ -188,7 +188,10 @@ fn split_row_shows_per_envelope_amount_total_and_count() {
     let acc = open_ok(&dir, &json);
     assert_clean(&acc);
 
-    let rows = acc.get_portfolio().envelope_history("groceries").expect("history");
+    let rows = acc
+        .get_portfolio()
+        .envelope_history("groceries")
+        .expect("history");
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(row.amount, Money::from_minor_units(-2105));
@@ -220,7 +223,10 @@ fn split_row_shows_per_envelope_amount_total_and_count() {
     );
     let acc2 = open_ok(&dir2, &json2);
     assert_clean(&acc2);
-    let rows2 = acc2.get_portfolio().envelope_history("groceries").expect("history");
+    let rows2 = acc2
+        .get_portfolio()
+        .envelope_history("groceries")
+        .expect("history");
     assert_eq!(rows2[0].split_count, 1);
     assert_eq!(rows2[0].total_amount, None);
 }
@@ -246,10 +252,16 @@ fn transfer_rows_show_counterparty_on_both_sides() {
     let acc = open_ok(&dir, &json);
     assert_clean(&acc);
 
-    let from_rows = acc.get_portfolio().envelope_history("groceries").expect("history");
+    let from_rows = acc
+        .get_portfolio()
+        .envelope_history("groceries")
+        .expect("history");
     assert_eq!(from_rows[0].counterparty.as_deref(), Some("Gas"));
     assert_eq!(from_rows[0].amount, Money::from_minor_units(-2000));
-    let to_rows = acc.get_portfolio().envelope_history("gas").expect("history");
+    let to_rows = acc
+        .get_portfolio()
+        .envelope_history("gas")
+        .expect("history");
     assert_eq!(to_rows[0].counterparty.as_deref(), Some("Groceries"));
     assert_eq!(to_rows[0].amount, Money::from_minor_units(2000));
 }
@@ -274,7 +286,11 @@ fn actor_resolution_order_display_then_username_then_id() {
             d = 1 + i,
             desc = desc,
             who = who,
-            idx = if i == 0 { String::new() } else { format!("{i}") }
+            idx = if i == 0 {
+                String::new()
+            } else {
+                format!("{i}")
+            }
         );
         transactions.push_str(&format!(r#""{id}":{bank},"#));
         bank_ids.push(id);
@@ -288,13 +304,7 @@ fn actor_resolution_order_display_then_username_then_id() {
         THREE_USERS,
         &format!(
             r#"{{"groceries":{},"groceries1":{},"groceries2":{},"gas":{}}}"#,
-            envelope_json_open(
-                "Groceries",
-                0,
-                -3500,
-                0,
-                &[bank_ids[0].as_str(), tx_id]
-            ),
+            envelope_json_open("Groceries", 0, -3500, 0, &[bank_ids[0].as_str(), tx_id]),
             envelope_json_open("Groceries 1", 0, -3000, 0, &[bank_ids[1].as_str()]),
             envelope_json_open("Groceries 2", 0, -3000, 0, &[bank_ids[2].as_str()]),
             envelope_json_open("Gas", 0, 500, 0, &[tx_id])
@@ -315,7 +325,10 @@ fn actor_resolution_order_display_then_username_then_id() {
     let gas_rows = acc.envelope_history("gas").expect("history");
     assert_eq!(gas_rows[0].actor, None);
     // The plain portfolio view (no user table) falls back to the raw id.
-    let plain = acc.get_portfolio().envelope_history("groceries").expect("history");
+    let plain = acc
+        .get_portfolio()
+        .envelope_history("groceries")
+        .expect("history");
     assert_eq!(plain[0].actor.as_deref(), Some("alice"));
 }
 
@@ -384,23 +397,38 @@ fn note_field_is_carried_on_every_kind() {
         "{}",
         &format!(
             r#"{{"groceries":{},"gas":{}}}"#,
-            envelope_json_open(
-                "Groceries",
-                0,
-                -3500,
-                0,
-                &[bank_id.as_str(), tx_id, adj_id]
-            ),
+            envelope_json_open("Groceries", 0, -3500, 0, &[bank_id.as_str(), tx_id, adj_id]),
             envelope_json_open("Gas", 0, 2000, 0, &[tx_id])
         ),
         &format!(
             r#"{{"{bank_id}":{bank},"{tx_id}":{tx},"{adj_id}":{adj}}}"#,
             bank_id = bank_id,
-            bank = bank_json("2024-02-01", "Store run", -1000, Some("bank note"), r#"{"groceries":{"amount_minor":-1000,"assigned_by":null,"assigned_at":null}}"#),
+            bank = bank_json(
+                "2024-02-01",
+                "Store run",
+                -1000,
+                Some("bank note"),
+                r#"{"groceries":{"amount_minor":-1000,"assigned_by":null,"assigned_at":null}}"#
+            ),
             tx_id = tx_id,
-            tx = transfer_json("2024-03-01", "Shift", 2000, "groceries", "gas", None, Some("transfer note")),
+            tx = transfer_json(
+                "2024-03-01",
+                "Shift",
+                2000,
+                "groceries",
+                "gas",
+                None,
+                Some("transfer note")
+            ),
             adj_id = adj_id,
-            adj = adjustment_json("2024-03-02", "Correction", -500, "groceries", None, Some("adjust note"))
+            adj = adjustment_json(
+                "2024-03-02",
+                "Correction",
+                -500,
+                "groceries",
+                None,
+                Some("adjust note")
+            )
         ),
         "[]",
     );
@@ -416,11 +444,19 @@ fn note_field_is_carried_on_every_kind() {
 fn last_row_balance_after_equals_envelope_balance_after_runtime_ops() {
     let dir = temp_dir("runtime_balance");
     let mut acc = empty_account(&dir);
-    acc.add_envelope("Groceries", Money::from_minor_units(40000)).expect("add");
+    acc.add_envelope("Groceries", Money::from_minor_units(40000))
+        .expect("add");
     acc.add_envelope("Gas", Money::ZERO).expect("add");
     let now = chrono::Utc::now();
-    acc.transfer_between_envelopes("groceries", "gas", Money::from_minor_units(2000), None, None, now)
-        .expect("transfer");
+    acc.transfer_between_envelopes(
+        "groceries",
+        "gas",
+        Money::from_minor_units(2000),
+        None,
+        None,
+        now,
+    )
+    .expect("transfer");
     acc.adjust_envelope_balance("groceries", Money::from_minor_units(-500), None, None, now)
         .expect("adjust");
     assert_clean(&acc);
@@ -438,7 +474,9 @@ fn last_row_balance_after_equals_envelope_balance_after_runtime_ops() {
 fn add_envelope_appends_at_end_with_slug_id_and_zero_balance() {
     let dir = temp_dir("add");
     let mut acc = empty_account(&dir);
-    let id1 = acc.add_envelope("Groceries", Money::from_minor_units(40000)).expect("add");
+    let id1 = acc
+        .add_envelope("Groceries", Money::from_minor_units(40000))
+        .expect("add");
     let id2 = acc.add_envelope("  Gas & Co  ", Money::ZERO).expect("add");
     assert_eq!(id1, "groceries");
     assert_eq!(id2, "gas_co");
@@ -471,14 +509,18 @@ fn add_envelope_errors_leave_json_byte_identical() {
     assert_eq!(serialize(&acc), before);
 
     // Case-insensitive against the Ignore bucket's name.
-    let err = acc.add_envelope("ignore", Money::ZERO).expect_err("ignore dup");
+    let err = acc
+        .add_envelope("ignore", Money::ZERO)
+        .expect_err("ignore dup");
     assert_eq!(
         err,
         app::envelope::EnvelopeError::DuplicateName("ignore".to_string())
     );
     assert_eq!(serialize(&acc), before);
 
-    let err = acc.add_envelope("New", Money::from_minor_units(-1)).expect_err("negative");
+    let err = acc
+        .add_envelope("New", Money::from_minor_units(-1))
+        .expect_err("negative");
     assert_eq!(err, app::envelope::EnvelopeError::NegativeBudget);
     assert_eq!(serialize(&acc), before);
 
@@ -538,13 +580,23 @@ fn rename_keeps_ids_and_indexes_working() {
     // Runtime transfer INTO the renamed envelope: the receiving side's
     // counterparty shows the NEW name.
     let now = chrono::Utc::now();
-    acc.transfer_between_envelopes("gas", "groceries", Money::from_minor_units(700), None, None, now)
-        .expect("transfer");
+    acc.transfer_between_envelopes(
+        "gas",
+        "groceries",
+        Money::from_minor_units(700),
+        None,
+        None,
+        now,
+    )
+    .expect("transfer");
     let food_rows = acc.envelope_history("groceries").expect("history");
     let last = food_rows.last().expect("rows");
     assert_eq!(last.counterparty.as_deref(), Some("Gas"));
     let gas_rows = acc.envelope_history("gas").expect("history");
-    assert_eq!(gas_rows.last().expect("rows").counterparty.as_deref(), Some("Food"));
+    assert_eq!(
+        gas_rows.last().expect("rows").counterparty.as_deref(),
+        Some("Food")
+    );
     assert_clean(&acc);
 }
 
@@ -556,7 +608,9 @@ fn rename_errors_leave_json_byte_identical() {
     acc.add_envelope("Gas", Money::ZERO).expect("add");
     let before = serialize(&acc);
 
-    let err = acc.rename_envelope("nope", "Whatever").expect_err("unknown");
+    let err = acc
+        .rename_envelope("nope", "Whatever")
+        .expect_err("unknown");
     assert_eq!(
         err,
         app::envelope::EnvelopeError::UnknownEnvelope("nope".to_string())
@@ -568,10 +622,15 @@ fn rename_errors_leave_json_byte_identical() {
     assert_eq!(serialize(&acc), before);
 
     let err = acc.rename_envelope("groceries", "gas").expect_err("dup");
-    assert_eq!(err, app::envelope::EnvelopeError::DuplicateName("gas".to_string()));
+    assert_eq!(
+        err,
+        app::envelope::EnvelopeError::DuplicateName("gas".to_string())
+    );
     assert_eq!(serialize(&acc), before);
 
-    let err = acc.rename_envelope(app::vope::IGNORE_BUCKET_ID, "X").expect_err("ignore");
+    let err = acc
+        .rename_envelope(app::vope::IGNORE_BUCKET_ID, "X")
+        .expect_err("ignore");
     assert_eq!(
         err,
         app::envelope::EnvelopeError::CannotModifyIgnore { action: "rename" }
@@ -579,8 +638,12 @@ fn rename_errors_leave_json_byte_identical() {
     assert_eq!(serialize(&acc), before);
 
     // Renaming to one's own name in a different case is allowed.
-    acc.rename_envelope("groceries", "GROCERIES").expect("own-name case change");
-    assert_eq!(acc.get_portfolio().view_vopes()["groceries"].name, "GROCERIES");
+    acc.rename_envelope("groceries", "GROCERIES")
+        .expect("own-name case change");
+    assert_eq!(
+        acc.get_portfolio().view_vopes()["groceries"].name,
+        "GROCERIES"
+    );
     assert_clean(&acc);
 }
 
@@ -588,8 +651,10 @@ fn rename_errors_leave_json_byte_identical() {
 fn set_envelope_budget_success_and_errors() {
     let dir = temp_dir("budget");
     let mut acc = empty_account(&dir);
-    acc.add_envelope("Groceries", Money::from_minor_units(40000)).expect("add");
-    acc.set_envelope_budget("groceries", Money::from_minor_units(45000)).expect("set");
+    acc.add_envelope("Groceries", Money::from_minor_units(40000))
+        .expect("add");
+    acc.set_envelope_budget("groceries", Money::from_minor_units(45000))
+        .expect("set");
     assert_eq!(
         acc.get_portfolio().view_vopes()["groceries"].budget,
         Money::from_minor_units(45000)
@@ -602,7 +667,9 @@ fn set_envelope_budget_success_and_errors() {
     assert_eq!(err, app::envelope::EnvelopeError::NegativeBudget);
     assert_eq!(serialize(&acc), before);
 
-    let err = acc.set_envelope_budget("nope", Money::ZERO).expect_err("unknown");
+    let err = acc
+        .set_envelope_budget("nope", Money::ZERO)
+        .expect_err("unknown");
     assert_eq!(
         err,
         app::envelope::EnvelopeError::UnknownEnvelope("nope".to_string())
@@ -631,8 +698,15 @@ fn remove_requires_empty_and_clears_undo_stack() {
     acc.add_envelope("Misc", Money::ZERO).expect("add");
     let now = chrono::Utc::now();
     // A transfer creates an undo entry and non-zero balances/indexes.
-    acc.transfer_between_envelopes("groceries", "gas", Money::from_minor_units(1000), None, None, now)
-        .expect("transfer");
+    acc.transfer_between_envelopes(
+        "groceries",
+        "gas",
+        Money::from_minor_units(1000),
+        None,
+        None,
+        now,
+    )
+    .expect("transfer");
     assert!(!acc.get_portfolio().view_undo_stack().is_empty());
 
     let before = serialize(&acc);
@@ -642,9 +716,18 @@ fn remove_requires_empty_and_clears_undo_stack() {
 
     // Move the money back; Groceries is empty again but still has history
     // rows -> still NotEmpty.
-    acc.transfer_between_envelopes("gas", "groceries", Money::from_minor_units(1000), None, None, now)
-        .expect("transfer back");
-    let err = acc.remove_envelope("groceries").expect_err("has transactions");
+    acc.transfer_between_envelopes(
+        "gas",
+        "groceries",
+        Money::from_minor_units(1000),
+        None,
+        None,
+        now,
+    )
+    .expect("transfer back");
+    let err = acc
+        .remove_envelope("groceries")
+        .expect_err("has transactions");
     assert_eq!(err, app::envelope::EnvelopeError::NotEmpty);
 
     // Misc has no transactions and zero balance: removable, and the whole
@@ -680,12 +763,8 @@ fn remove_after_assign_unassign_leaves_clean_account() {
     acc.add_envelope("Groceries", Money::ZERO).expect("add");
     acc.add_envelope("Gas", Money::ZERO).expect("add");
     // Import a real fixture CSV so there is a pending transaction.
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/bank_sample.csv");
-    let report = acc.import_csv_files(
-        &[fixture],
-        &app::import::ImportOptions::default(),
-    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bank_sample.csv");
+    let report = acc.import_csv_files(&[fixture], &app::import::ImportOptions::default());
     assert_eq!(report.totals.imported, 4);
     let tx_id = acc.pending_ids().first().cloned().expect("pending tx");
     let now = chrono::Utc::now();
@@ -698,7 +777,8 @@ fn remove_after_assign_unassign_leaves_clean_account() {
     )
     .expect("assign");
     assert!(!acc.get_portfolio().view_undo_stack().is_empty());
-    acc.unassign_transaction(&tx_id, None, now).expect("unassign");
+    acc.unassign_transaction(&tx_id, None, now)
+        .expect("unassign");
     // Groceries is empty again: removable; the undo stack is cleared.
     acc.remove_envelope("groceries").expect("remove");
     assert!(acc.get_portfolio().view_undo_stack().is_empty());
@@ -725,7 +805,8 @@ fn set_account_name_rules() {
 
     acc.set_account_name("  My  Account  ").expect("set");
     assert_eq!(acc.get_name(), "My  Account");
-    acc.set_account_name(&"y".repeat(80)).expect("exactly 80 ok");
+    acc.set_account_name(&"y".repeat(80))
+        .expect("exactly 80 ok");
     assert_clean(&acc);
 }
 

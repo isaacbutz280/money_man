@@ -163,7 +163,10 @@ mod tests {
         r.split_count = 2;
         r.total_amount = Some(money(4210));
         let d = history_text(&r);
-        assert_eq!(d.subtitle.as_deref(), Some("$21.05 of $42.10, split 2 ways"));
+        assert_eq!(
+            d.subtitle.as_deref(),
+            Some("$21.05 of $42.10, split 2 ways")
+        );
     }
 
     #[test]

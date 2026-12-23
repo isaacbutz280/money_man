@@ -80,8 +80,11 @@ mod tests {
 
     #[test]
     fn valid_transfer_carries_amount_and_trimmed_note() {
-        let req = validate_transfer(&model("groceries", "gas", "25.00", "  lunch  "), &envelopes())
-            .expect("valid");
+        let req = validate_transfer(
+            &model("groceries", "gas", "25.00", "  lunch  "),
+            &envelopes(),
+        )
+        .expect("valid");
         assert_eq!(req.from, "groceries");
         assert_eq!(req.to, "gas");
         assert_eq!(req.amount, Money::parse("25.00").expect("money"));
@@ -136,8 +139,8 @@ mod tests {
 
     #[test]
     fn amount_with_symbols_and_whitespace_parses() {
-        let req =
-            validate_transfer(&model("groceries", "gas", " $25.00 ", ""), &envelopes()).expect("ok");
+        let req = validate_transfer(&model("groceries", "gas", " $25.00 ", ""), &envelopes())
+            .expect("ok");
         assert_eq!(req.amount, Money::parse("25.00").expect("money"));
     }
 }

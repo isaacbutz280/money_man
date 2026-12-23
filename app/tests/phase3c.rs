@@ -157,13 +157,20 @@ fn opening_balance_zero_is_omitted_from_wire_format() {
 #[test]
 fn opening_balance_nonzero_round_trips_through_save_open() {
     let dir = temp_dir("opening_roundtrip");
-    let envelopes = format!("{{{},{}}}", envelope_json("groceries", "Groceries", 40000, 5000), envelope_json("zero", "Zero", 1000, 0));
+    let envelopes = format!(
+        "{{{},{}}}",
+        envelope_json("groceries", "Groceries", 40000, 5000),
+        envelope_json("zero", "Zero", 1000, 0)
+    );
     let mut acc = open_account(&dir, &envelopes);
     acc.save().expect("save");
     let reopened = Account::open(dir.join("acc.json")).expect("reopen");
     let vopes = reopened.get_portfolio().view_vopes();
     assert_eq!(
-        vopes.get("groceries").expect("groceries").opening_balance_minor,
+        vopes
+            .get("groceries")
+            .expect("groceries")
+            .opening_balance_minor,
         Money::from_minor_units(5000)
     );
     assert_eq!(
@@ -234,7 +241,10 @@ fn archive_mode_archives_every_transaction_with_zero_allocations() {
                 panic!("unexpected balance adjustment in archive migration")
             }
         }
-        assert!(port.contains_transaction(id), "transaction {id} is not known");
+        assert!(
+            port.contains_transaction(id),
+            "transaction {id} is not known"
+        );
     }
     assert_eq!(tx_count, report.canonical_transactions_created);
 
@@ -280,14 +290,20 @@ fn archive_mode_preserves_balances_and_budgets_verbatim() {
             .values()
             .find(|e| e.name == legacy_vope.name)
             .unwrap_or_else(|| panic!("missing migrated envelope {}", legacy_vope.name));
-        assert_eq!(env.budget, expected_budget, "budget mismatch for {}", legacy_vope.name);
+        assert_eq!(
+            env.budget, expected_budget,
+            "budget mismatch for {}",
+            legacy_vope.name
+        );
         assert_eq!(
             env.actual_amount, expected_actual,
-            "actual mismatch for {}", legacy_vope.name
+            "actual mismatch for {}",
+            legacy_vope.name
         );
         assert_eq!(
             env.opening_balance_minor, expected_actual,
-            "opening balance != stored actual for {}", legacy_vope.name
+            "opening balance != stored actual for {}",
+            legacy_vope.name
         );
     }
 
@@ -303,13 +319,19 @@ fn archive_mode_reopens_clean_and_round_trips_through_save() {
 
     let mut acc = Account::open(dst.clone()).expect("open migrated");
     let vreport = app::validation::validate_account(&acc);
-    assert!(vreport.is_clean(), "archive migrated file is not clean: {vreport}");
+    assert!(
+        vreport.is_clean(),
+        "archive migrated file is not clean: {vreport}"
+    );
 
     let resaved = dir.join("resaved_acc.json");
     acc.save_as(&resaved).expect("save_as");
     let reopened = Account::open(resaved).expect("reopen resaved");
     let vreport2 = app::validation::validate_account(&reopened);
-    assert!(vreport2.is_clean(), "resaved archive file is not clean: {vreport2}");
+    assert!(
+        vreport2.is_clean(),
+        "resaved archive file is not clean: {vreport2}"
+    );
 
     assert_eq!(
         acc.get_portfolio().view_vopes().len(),
@@ -350,12 +372,20 @@ fn archive_report_has_counts_date_range_and_totals() {
     assert!(report.archived_date_min.is_some());
     assert!(report.archived_date_max.is_some());
 
-    let ids: Vec<&str> = report.archive_envelopes.iter().map(|r| r.vope_id.as_str()).collect();
+    let ids: Vec<&str> = report
+        .archive_envelopes
+        .iter()
+        .map(|r| r.vope_id.as_str())
+        .collect();
     let mut sorted = ids.clone();
     sorted.sort_unstable();
     assert_eq!(ids, sorted, "archive envelope table is not sorted by id");
 
-    let budget_sum: i64 = report.archive_envelopes.iter().map(|r| r.budget_minor).sum();
+    let budget_sum: i64 = report
+        .archive_envelopes
+        .iter()
+        .map(|r| r.budget_minor)
+        .sum();
     let balance_sum: i64 = report
         .archive_envelopes
         .iter()
@@ -368,7 +398,10 @@ fn archive_report_has_counts_date_range_and_totals() {
     assert!(out.contains("archive mode"), "got:\n{out}");
     assert!(out.contains("archived date range"), "got:\n{out}");
     for desc in ["Fixture Market", "Fixture Fuel", "Split Vendor Co"] {
-        assert!(!out.contains(desc), "archive render leaked {desc:?}:\n{out}");
+        assert!(
+            !out.contains(desc),
+            "archive render leaked {desc:?}:\n{out}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

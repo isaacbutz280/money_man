@@ -41,8 +41,7 @@ fn write_and_open(dir: &Path, json: &str) -> Result<Account, AccountError> {
 }
 
 fn open_empty_account(dir: &Path) -> Account {
-    write_and_open(dir, &v2_account_json("{}", "{}", "[]", "[]"))
-        .expect("open empty account")
+    write_and_open(dir, &v2_account_json("{}", "{}", "[]", "[]")).expect("open empty account")
 }
 
 fn import_lines(acc: &mut Account, dir: &Path, name: &str, lines: &[&str]) -> Vec<String> {
@@ -84,8 +83,14 @@ fn preview_shares_weighted_split() {
     let spec = AssignSpec::Weighted(vec![("food".into(), 2), ("fun".into(), 1)]);
     let shares = assign::preview_shares(&spec, Money::from_minor_units(-900))
         .expect("weighted split must preview");
-    assert_eq!(shares[0], ("food".to_string(), Money::from_minor_units(-600)));
-    assert_eq!(shares[1], ("fun".to_string(), Money::from_minor_units(-300)));
+    assert_eq!(
+        shares[0],
+        ("food".to_string(), Money::from_minor_units(-600))
+    );
+    assert_eq!(
+        shares[1],
+        ("fun".to_string(), Money::from_minor_units(-300))
+    );
 }
 
 #[test]
@@ -121,9 +126,11 @@ fn preview_shares_errors_and_signs() {
         .expect_err("empty selection must fail");
     assert_eq!(err, AssignError::EmptySelection);
     // All-zero weights are refused.
-    let err =
-        assign::preview_shares(&AssignSpec::Weighted(vec![("a".into(), 0)]), Money::from_minor_units(-100))
-            .expect_err("zero total weight must fail");
+    let err = assign::preview_shares(
+        &AssignSpec::Weighted(vec![("a".into(), 0)]),
+        Money::from_minor_units(-100),
+    )
+    .expect_err("zero total weight must fail");
     assert_eq!(err, AssignError::ZeroTotalWeight);
     // Positive amounts preview fine too (signs are not restricted here).
     let shares = assign::preview_shares(
@@ -144,7 +151,12 @@ fn peek_undo_summarizes_assignment_and_ignore() {
         .add_vope("Groceries", Money::ZERO)
         .expect("add envelope");
     acc.add_user("alice", "alice", "Alice").expect("add user");
-    let ids = import_lines(&mut acc, &dir, "a.csv", &["01/15/2024,MARKET,-42.10", "01/16/2024,SHOP,-5.00"]);
+    let ids = import_lines(
+        &mut acc,
+        &dir,
+        "a.csv",
+        &["01/15/2024,MARKET,-42.10", "01/16/2024,SHOP,-5.00"],
+    );
     let (id1, id2) = (ids[0].clone(), ids[1].clone());
 
     acc.assign_transaction_v2(
@@ -295,9 +307,15 @@ fn backup_before_save_creates_dated_copy() {
 fn backup_before_save_same_day_is_noop_then_next_day_copies() {
     let dir = temp_dir("backup_sameday");
     let acc = open_empty_account(&dir);
-    assert!(acc.backup_before_save(fixed_now()).expect("backup 1").is_some());
+    assert!(acc
+        .backup_before_save(fixed_now())
+        .expect("backup 1")
+        .is_some());
     // Same day again: never overwritten, no second file.
-    assert!(acc.backup_before_save(fixed_now()).expect("backup 2").is_none());
+    assert!(acc
+        .backup_before_save(fixed_now())
+        .expect("backup 2")
+        .is_none());
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .expect("read dir")
         .filter_map(|e| e.ok())

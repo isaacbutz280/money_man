@@ -1,6 +1,6 @@
+use crate::features::{piechart, welcome_msg};
 use crate::wrap_app::Session;
 use eframe::egui;
-use crate::features::{piechart, welcome_msg};
 
 /// Home screen: welcome banner + budget pie chart, plus the account-level
 /// "Rename account…" action (Phase 6c step 3).
@@ -44,7 +44,9 @@ impl super::AccDisp for Home {
                     ));
                 });
 
-                let t = acc.get_portfolio().view_vopes()
+                let t = acc
+                    .get_portfolio()
+                    .view_vopes()
                     .values()
                     .map(|d| (d.name.as_str(), d.budget.as_f64()))
                     .collect::<Vec<(&str, f64)>>();

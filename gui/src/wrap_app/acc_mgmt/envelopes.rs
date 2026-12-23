@@ -209,7 +209,12 @@ impl Envelopes {
     // Right column: header, actions, history
     // ------------------------------------------------------------------
 
-    fn envelope_detail(&mut self, ui: &mut egui::Ui, acc: &mut Box<app::Account>, session: &mut Session) {
+    fn envelope_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
         let Some(selected_id) = self.selected.clone() else {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
@@ -332,15 +337,22 @@ impl Envelopes {
     }
 
     /// The virtualised history list for the selected envelope.
-    fn history_list(&mut self, ui: &mut egui::Ui, acc: &mut Box<app::Account>, session: &mut Session) {
+    fn history_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
         let Some(selected_id) = self.selected.clone() else {
             return;
         };
         let revision = session.revision;
-        let loaded = self.cache.get_or_refresh(&selected_id, revision, |envelope_id| {
-            acc.envelope_history(envelope_id)
-                .map_err(|e| format!("History failed: {e}"))
-        });
+        let loaded = self
+            .cache
+            .get_or_refresh(&selected_id, revision, |envelope_id| {
+                acc.envelope_history(envelope_id)
+                    .map_err(|e| format!("History failed: {e}"))
+            });
         let rows = match loaded {
             Ok(rows) => rows,
             Err(message) => {
@@ -355,12 +367,24 @@ impl Envelopes {
 
         // Column header row.
         ui.horizontal(|ui| {
-            ui.add_sized(egui::vec2(DATE_COL, 0.0), egui::Label::new(egui::RichText::new("Date").strong()));
+            ui.add_sized(
+                egui::vec2(DATE_COL, 0.0),
+                egui::Label::new(egui::RichText::new("Date").strong()),
+            );
             ui.label(egui::RichText::new("Description").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_sized(egui::vec2(ACTOR_COL, 0.0), egui::Label::new(egui::RichText::new("Who").strong()));
-                ui.add_sized(egui::vec2(MONEY_COL, 0.0), egui::Label::new(egui::RichText::new("Balance after").strong()));
-                ui.add_sized(egui::vec2(MONEY_COL, 0.0), egui::Label::new(egui::RichText::new("Amount").strong()));
+                ui.add_sized(
+                    egui::vec2(ACTOR_COL, 0.0),
+                    egui::Label::new(egui::RichText::new("Who").strong()),
+                );
+                ui.add_sized(
+                    egui::vec2(MONEY_COL, 0.0),
+                    egui::Label::new(egui::RichText::new("Balance after").strong()),
+                );
+                ui.add_sized(
+                    egui::vec2(MONEY_COL, 0.0),
+                    egui::Label::new(egui::RichText::new("Amount").strong()),
+                );
             });
         });
         ui.separator();
@@ -378,26 +402,43 @@ impl Envelopes {
                         egui::vec2(ui.available_width(), ROW_HEIGHT),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add_sized(egui::vec2(DATE_COL, ROW_HEIGHT), egui::Label::new(&display.date_text));
+                            ui.add_sized(
+                                egui::vec2(DATE_COL, ROW_HEIGHT),
+                                egui::Label::new(&display.date_text),
+                            );
                             ui.vertical(|ui| {
                                 ui.strong(&display.title);
                                 if let Some(subtitle) = &display.subtitle {
                                     ui.weak(egui::RichText::new(subtitle).small());
                                 }
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_sized(egui::vec2(ACTOR_COL, ROW_HEIGHT), egui::Label::new(
-                                    display.actor_text.as_deref().unwrap_or("—"),
-                                ));
-                                ui.add_sized(egui::vec2(MONEY_COL, ROW_HEIGHT), egui::Label::new(&display.balance_text));
-                                ui.add_sized(egui::vec2(MONEY_COL, ROW_HEIGHT), egui::Label::new(
-                                    egui::RichText::new(&display.amount_text).color(if display.amount_negative {
-                                        egui::Color32::RED
-                                    } else {
-                                        egui::Color32::from_rgb(46, 160, 67)
-                                    }),
-                                ));
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_sized(
+                                        egui::vec2(ACTOR_COL, ROW_HEIGHT),
+                                        egui::Label::new(
+                                            display.actor_text.as_deref().unwrap_or("—"),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2(MONEY_COL, ROW_HEIGHT),
+                                        egui::Label::new(&display.balance_text),
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2(MONEY_COL, ROW_HEIGHT),
+                                        egui::Label::new(
+                                            egui::RichText::new(&display.amount_text).color(
+                                                if display.amount_negative {
+                                                    egui::Color32::RED
+                                                } else {
+                                                    egui::Color32::from_rgb(46, 160, 67)
+                                                },
+                                            ),
+                                        ),
+                                    );
+                                },
+                            );
                         },
                     );
                 }
@@ -408,7 +449,12 @@ impl Envelopes {
     // Dialog windows
     // ------------------------------------------------------------------
 
-    fn add_window(&mut self, ui: &mut egui::Ui, acc: &mut Box<app::Account>, session: &mut Session) {
+    fn add_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
         if !self.show_add {
             return;
         }
@@ -451,14 +497,21 @@ impl Envelopes {
             self.cache.invalidate();
             session.bump_revision();
             session.save_account(acc);
-            session.status.set_info(format!("Envelope “{}” added", self.form.name.trim()));
+            session
+                .status
+                .set_info(format!("Envelope “{}” added", self.form.name.trim()));
             self.show_add = false;
         } else if !open {
             self.show_add = false;
         }
     }
 
-    fn rename_window(&mut self, ui: &mut egui::Ui, acc: &mut Box<app::Account>, session: &mut Session) {
+    fn rename_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
         if !self.show_rename {
             return;
         }
@@ -503,14 +556,21 @@ impl Envelopes {
         if renamed {
             session.bump_revision();
             session.save_account(acc);
-            session.status.set_info(format!("Envelope renamed to “{}”", self.form.name.trim()));
+            session
+                .status
+                .set_info(format!("Envelope renamed to “{}”", self.form.name.trim()));
             self.show_rename = false;
         } else if !open {
             self.show_rename = false;
         }
     }
 
-    fn budget_window(&mut self, ui: &mut egui::Ui, acc: &mut Box<app::Account>, session: &mut Session) {
+    fn budget_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
         if !self.show_budget {
             return;
         }
@@ -562,7 +622,12 @@ impl Envelopes {
         }
     }
 
-    fn delete_confirm_window(&mut self, ui: &mut egui::Ui, acc: &mut Box<app::Account>, session: &mut Session) {
+    fn delete_confirm_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        acc: &mut Box<app::Account>,
+        session: &mut Session,
+    ) {
         if !self.show_delete_confirm {
             return;
         }
@@ -603,7 +668,9 @@ impl Envelopes {
             self.cache.invalidate();
             session.bump_revision();
             session.save_account(acc);
-            session.status.set_info(format!("Envelope “{name}” deleted"));
+            session
+                .status
+                .set_info(format!("Envelope “{name}” deleted"));
             self.show_delete_confirm = false;
         } else if !open {
             self.show_delete_confirm = false;
@@ -699,11 +766,13 @@ impl Envelopes {
                                     Utc::now(),
                                 ) {
                                     Err(e) => error = Some(e.to_string()),
-                                    Ok(_) => done = Some((
-                                        request.amount,
-                                        name_of(&request.from),
-                                        name_of(&request.to),
-                                    )),
+                                    Ok(_) => {
+                                        done = Some((
+                                            request.amount,
+                                            name_of(&request.from),
+                                            name_of(&request.to),
+                                        ))
+                                    }
                                 }
                             }
                         }
@@ -720,8 +789,9 @@ impl Envelopes {
             self.remember_user(session, self.transfer_user.as_deref());
             session.bump_revision();
             session.save_account(acc);
-            session.status
-                .set_info(format!("Transferred {amount} from {from_name} to {to_name}"));
+            session.status.set_info(format!(
+                "Transferred {amount} from {from_name} to {to_name}"
+            ));
             self.show_transfer = false;
         } else if !open {
             self.show_transfer = false;
@@ -757,7 +827,11 @@ impl Envelopes {
             .resizable(false)
             .show(ui.ctx(), |ui| {
                 ui.radio_value(&mut self.adjust.mode, AdjustMode::ByDelta, "Change by");
-                ui.radio_value(&mut self.adjust.mode, AdjustMode::SetBalance, "Set balance to");
+                ui.radio_value(
+                    &mut self.adjust.mode,
+                    AdjustMode::SetBalance,
+                    "Set balance to",
+                );
                 ui.label("Amount");
                 ui.text_edit_singleline(&mut self.adjust.amount_text);
                 ui.label("Note (optional)");

@@ -32,7 +32,8 @@ impl Prefs {
     pub fn load(path: &Path) -> Self {
         let mut prefs = Prefs::default();
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(&text)
             {
                 if let Some(serde_json::Value::String(s)) = map.get("last_path") {
                     if !s.is_empty() {
@@ -56,12 +57,18 @@ impl Prefs {
         if let Some(p) = &self.last_path {
             let s = p.to_string_lossy();
             if !s.is_empty() {
-                map.insert("last_path".to_string(), serde_json::Value::String(s.into_owned()));
+                map.insert(
+                    "last_path".to_string(),
+                    serde_json::Value::String(s.into_owned()),
+                );
             }
         }
         if let Some(u) = &self.last_user {
             if !u.is_empty() {
-                map.insert("last_user".to_string(), serde_json::Value::String(u.clone()));
+                map.insert(
+                    "last_user".to_string(),
+                    serde_json::Value::String(u.clone()),
+                );
             }
         }
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(map))
@@ -151,7 +158,12 @@ mod tests {
         };
         prefs.save(&path).expect("save into nested dir");
         assert_eq!(Prefs::load(&path), prefs);
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent").parent().expect("grandparent"));
+        let _ = std::fs::remove_dir_all(
+            path.parent()
+                .expect("parent")
+                .parent()
+                .expect("grandparent"),
+        );
     }
 
     #[test]

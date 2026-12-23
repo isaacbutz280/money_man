@@ -59,11 +59,10 @@
 
 use crate::{
     envelope::{self, Envelope},
-    fingerprint,
-    import,
+    fingerprint, import,
     legacy::{parse_legacy_transaction, LegacyAccount},
     money::{Money, MoneyError},
-    portfolio::{IGNORE_BUCKET_NAME, TxState},
+    portfolio::{TxState, IGNORE_BUCKET_NAME},
     transaction::{BankTransaction, EnvelopeAllocation, Transaction},
     validation::{validate_account, validate_balances},
     vope::Vope,
@@ -550,7 +549,9 @@ impl MigrationReport {
         // Balance reconciliation table (stored vs allocation-implied).
         if !self.reconciliation.is_empty() {
             lines.push(String::new());
-            lines.push("  balance reconciliation (stored actual vs allocation-implied):".to_string());
+            lines.push(
+                "  balance reconciliation (stored actual vs allocation-implied):".to_string(),
+            );
             let id_w = self
                 .reconciliation
                 .iter()
@@ -593,8 +594,16 @@ impl MigrationReport {
                     name_w = name_w
                 ));
             }
-            let nonzero = self.reconciliation.iter().filter(|r| r.delta_minor != 0).count();
-            let abs_sum: i64 = self.reconciliation.iter().map(|r| r.delta_minor.abs()).sum();
+            let nonzero = self
+                .reconciliation
+                .iter()
+                .filter(|r| r.delta_minor != 0)
+                .count();
+            let abs_sum: i64 = self
+                .reconciliation
+                .iter()
+                .map(|r| r.delta_minor.abs())
+                .sum();
             let delta_sum: i64 = self.reconciliation.iter().map(|r| r.delta_minor).sum();
             lines.push(format!(
                 "    totals: {} envelope(s) with non-zero delta | sum|delta| {} | sum delta {}",
@@ -610,7 +619,9 @@ impl MigrationReport {
         lines.push("  duplicates (within envelope):".to_string());
         lines.push(format!(
             "    groups: {} | extra copies merged: {} | extra money: {}",
-            dd.duplicate_groups, dd.extra_copies_merged, dollars(dd.extra_money_minor)
+            dd.duplicate_groups,
+            dd.extra_copies_merged,
+            dollars(dd.extra_money_minor)
         ));
         if dd.top_extra_envelopes.is_empty() {
             lines.push("    top envelopes by extra money: (none)".to_string());
@@ -619,7 +630,9 @@ impl MigrationReport {
             for e in &dd.top_extra_envelopes {
                 lines.push(format!(
                     "      {} ({}) extra {}",
-                    e.vope_id, e.vope_name, dollars(e.extra_minor)
+                    e.vope_id,
+                    e.vope_name,
+                    dollars(e.extra_minor)
                 ));
             }
         }
@@ -636,7 +649,8 @@ impl MigrationReport {
         ));
         lines.push(format!(
             "    unallocated money: {} transaction(s), {}",
-            io.unallocated_count, dollars(io.unallocated_minor)
+            io.unallocated_count,
+            dollars(io.unallocated_minor)
         ));
         let sh = &self.split_histogram;
         lines.push(String::new());
@@ -1151,12 +1165,7 @@ pub fn migrate_legacy_file_with_options(
             warnings.push(format!(
                 "allocation discrepancy: {} | {} | {} split across {} bucket(s) \
                  allocates {} (leftover {} minor units preserved unallocated)",
-                g.date,
-                g.desc,
-                g.amount,
-                k,
-                allocated,
-                leftover
+                g.date, g.desc, g.amount, k, allocated, leftover
             ));
             // Structured record backing the report's by-code section and
             // verbose mode. One record per mismatched transaction; the
@@ -1167,12 +1176,7 @@ pub fn migrate_legacy_file_with_options(
                 message: format!(
                     "allocation discrepancy: {} | {} | {} split across {} bucket(s) \
                      allocates {} (leftover {} minor units preserved unallocated)",
-                    g.date,
-                    g.desc,
-                    g.amount,
-                    k,
-                    allocated,
-                    leftover
+                    g.date, g.desc, g.amount, k, allocated, leftover
                 ),
                 date: Some(g.date.format("%Y-%m-%d").to_string()),
                 description: Some(g.desc.clone()),
@@ -1307,8 +1311,7 @@ pub fn migrate_legacy_file_with_options(
         for (bucket, extra) in &g.within_extra_by_bucket {
             if let BucketRef::Envelope(i) = bucket {
                 if let Some((env_id, _)) = account.get_portfolio().view_vopes().get_index(*i) {
-                    *extra_dup_by_env.entry(env_id.clone()).or_insert(0) +=
-                        (*extra as i64) * share;
+                    *extra_dup_by_env.entry(env_id.clone()).or_insert(0) += (*extra as i64) * share;
                 }
             }
         }

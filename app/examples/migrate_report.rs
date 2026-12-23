@@ -87,10 +87,7 @@ fn main() -> ExitCode {
                 i += 1;
                 let mut got_any = false;
                 let needed_for_positional = 2usize.saturating_sub(positional.len());
-                while i < args.len()
-                    && free[i]
-                    && suffix_free[i + 1] >= needed_for_positional
-                {
+                while i < args.len() && free[i] && suffix_free[i + 1] >= needed_for_positional {
                     check_csv.push(PathBuf::from(&args[i]));
                     got_any = true;
                     i += 1;
@@ -172,11 +169,7 @@ fn print_check(csv: &Path, check: &app::migration::CsvCheck) {
     }
     println!(
         "  rows read: {} | row errors: {} | skipped: {} | already known: {} | new: {}",
-        check.rows_read,
-        check.row_errors,
-        check.skipped_by_status,
-        check.already_known,
-        check.new
+        check.rows_read, check.row_errors, check.skipped_by_status, check.already_known, check.new
     );
     match (&check.new_date_min, &check.new_date_max) {
         (Some(min), Some(max)) => println!("  new rows date range: {min} .. {max}"),

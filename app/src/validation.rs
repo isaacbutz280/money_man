@@ -19,7 +19,7 @@
 
 use crate::{
     money::Money,
-    portfolio::{IGNORE_BUCKET_NAME, TxState, UndoEntry},
+    portfolio::{TxState, UndoEntry, IGNORE_BUCKET_NAME},
     transaction,
     vope::IGNORE_BUCKET_ID,
     Account,
@@ -665,7 +665,10 @@ pub fn validate_account(account: &Account) -> ValidationReport {
     // must not be trusted either.
     for entry in port.view_undo_stack() {
         match entry {
-            UndoEntry::Assign { transaction_id, envelope_id } => {
+            UndoEntry::Assign {
+                transaction_id,
+                envelope_id,
+            } => {
                 if !canonical.contains_key(transaction_id) {
                     report.push(
                         Severity::Error,

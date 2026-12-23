@@ -53,8 +53,8 @@ fn assert_clean(acc: &Account) {
 
 #[test]
 fn layout_a_is_recognized_as_bank_format() {
-    let parsed = app::import::parse_bank_csv_path(&fixture("bank_layout_a.csv"))
-        .expect("layout A parses");
+    let parsed =
+        app::import::parse_bank_csv_path(&fixture("bank_layout_a.csv")).expect("layout A parses");
     assert_eq!(parsed.format, Some(CsvFormat::Bank));
     // 10 data rows: 6 usable, 3 row errors, 1 skipped by status.
     assert_eq!(parsed.rows.len(), 6);
@@ -64,8 +64,8 @@ fn layout_a_is_recognized_as_bank_format() {
 
 #[test]
 fn layout_a_amounts_follow_the_debit_credit_rule() {
-    let parsed = app::import::parse_bank_csv_path(&fixture("bank_layout_a.csv"))
-        .expect("layout A parses");
+    let parsed =
+        app::import::parse_bank_csv_path(&fixture("bank_layout_a.csv")).expect("layout A parses");
 
     // Debit (money out, written positive) becomes the negative absolute value.
     let groceries = &parsed.rows[0];
@@ -102,8 +102,8 @@ fn layout_a_amounts_follow_the_debit_credit_rule() {
 
 #[test]
 fn layout_a_bad_rows_are_row_errors_and_never_abort_the_file() {
-    let parsed = app::import::parse_bank_csv_path(&fixture("bank_layout_a.csv"))
-        .expect("layout A parses");
+    let parsed =
+        app::import::parse_bank_csv_path(&fixture("bank_layout_a.csv")).expect("layout A parses");
 
     // Empty Debit AND Credit -> "no amount" (line 8), never coerced to zero.
     // Both filled -> "both debit and credit set" (line 9).
@@ -111,9 +111,14 @@ fn layout_a_bad_rows_are_row_errors_and_never_abort_the_file() {
     let messages: Vec<&str> = parsed.errors.iter().map(|e| e.message.as_str()).collect();
     let lines: Vec<u64> = parsed.errors.iter().map(|e| e.line).collect();
     assert_eq!(lines, vec![8, 9, 11]);
-    assert!(messages.iter().any(|m| m.contains("no amount")), "{messages:?}");
     assert!(
-        messages.iter().any(|m| m.contains("both debit and credit set")),
+        messages.iter().any(|m| m.contains("no amount")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("both debit and credit set")),
         "{messages:?}"
     );
     assert!(
@@ -132,8 +137,8 @@ fn layout_a_bad_rows_are_row_errors_and_never_abort_the_file() {
 
 #[test]
 fn layout_b_is_recognized_without_a_balance_column() {
-    let parsed = app::import::parse_bank_csv_path(&fixture("bank_layout_b.csv"))
-        .expect("layout B parses");
+    let parsed =
+        app::import::parse_bank_csv_path(&fixture("bank_layout_b.csv")).expect("layout B parses");
     assert_eq!(parsed.format, Some(CsvFormat::Bank));
     assert_eq!(parsed.rows.len(), 4);
     assert!(parsed.errors.is_empty());
@@ -153,7 +158,10 @@ fn unrecognized_header_reports_found_names_and_supported_layouts() {
         .expect_err("junk header must be rejected");
     match &err {
         ImportError::UnrecognizedFormat { found } => {
-            assert_eq!(found, &vec!["foo".to_string(), "bar".to_string(), "baz".to_string()]);
+            assert_eq!(
+                found,
+                &vec!["foo".to_string(), "bar".to_string(), "baz".to_string()]
+            );
         }
         other => panic!("expected UnrecognizedFormat, got {other:?}"),
     }
@@ -195,8 +203,11 @@ Balance,Debit,Extra Unknown,Classification,Credit,Post Date,Status,Description,A
 #[test]
 fn bom_and_crlf_variants_parse_identically() {
     let plain = std::fs::read_to_string(fixture("bank_layout_a.csv")).expect("read fixture");
-    let baseline = app::import::parse_csv_auto(std::io::Cursor::new(plain.clone()), &ImportOptions::default())
-        .expect("plain parses");
+    let baseline = app::import::parse_csv_auto(
+        std::io::Cursor::new(plain.clone()),
+        &ImportOptions::default(),
+    )
+    .expect("plain parses");
 
     // CRLF line endings.
     let crlf = plain.replace('\n', "\r\n");
@@ -278,7 +289,11 @@ Account Number,Post Date,Description,Debit,Credit,Status
     assert_eq!(parsed.rows.len(), 1);
     assert_eq!(parsed.errors.len(), 1);
     assert_eq!(parsed.errors[0].line, 2);
-    assert!(parsed.errors[0].message.contains("too short"), "{}", parsed.errors[0]);
+    assert!(
+        parsed.errors[0].message.contains("too short"),
+        "{}",
+        parsed.errors[0]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -363,8 +378,22 @@ fn import_csv_files_processes_files_in_name_order() {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let mut acc = open_empty_account("order");
 
-    let z = write_csv_in(&dir, "z_last.csv", &format!("{BANK_HEADER}{}", bank_row("01/10/2024", "Z Row", "1.00", "")));
-    let a = write_csv_in(&dir, "a_first.csv", &format!("{BANK_HEADER}{}", bank_row("01/11/2024", "A Row", "2.00", "")));
+    let z = write_csv_in(
+        &dir,
+        "z_last.csv",
+        &format!(
+            "{BANK_HEADER}{}",
+            bank_row("01/10/2024", "Z Row", "1.00", "")
+        ),
+    );
+    let a = write_csv_in(
+        &dir,
+        "a_first.csv",
+        &format!(
+            "{BANK_HEADER}{}",
+            bank_row("01/11/2024", "A Row", "2.00", "")
+        ),
+    );
     // Passed in reverse-name order on purpose.
     let report = acc.import_csv_files(&[z, a], &ImportOptions::default());
 
@@ -406,7 +435,8 @@ fn overlapping_exports_converge_in_either_order() {
 
     // Order 1: A then B.
     let mut acc1 = open_empty_account("overlap1");
-    let report1 = acc1.import_csv_files(&[path_a.clone(), path_b.clone()], &ImportOptions::default());
+    let report1 =
+        acc1.import_csv_files(&[path_a.clone(), path_b.clone()], &ImportOptions::default());
     assert_eq!(report1.totals.files_ok, 2);
     assert_eq!(report1.totals.imported, 10); // all unique rows
     assert_eq!(report1.totals.already_known, 6); // the shared rows, once
@@ -421,7 +451,8 @@ fn overlapping_exports_converge_in_either_order() {
 
     // Order 2: B then A, into a fresh account.
     let mut acc2 = open_empty_account("overlap2");
-    let report2 = acc2.import_csv_files(&[path_b.clone(), path_a.clone()], &ImportOptions::default());
+    let report2 =
+        acc2.import_csv_files(&[path_b.clone(), path_a.clone()], &ImportOptions::default());
     assert_eq!(report2.totals.imported, 10);
     assert_eq!(report2.totals.already_known, 6);
     acc2.save().expect("save");
@@ -515,7 +546,14 @@ fn import_csv_files_and_save_saves_only_when_something_was_imported() {
     assert_eq!(bytes_before, bytes_after);
 
     // One new row -> exactly one save, file updated.
-    let fresh = write_csv_in(&dir, "fresh.csv", &format!("{BANK_HEADER}{}", bank_row("02/01/2024", "Brand New", "3.00", "")));
+    let fresh = write_csv_in(
+        &dir,
+        "fresh.csv",
+        &format!(
+            "{BANK_HEADER}{}",
+            bank_row("02/01/2024", "Brand New", "3.00", "")
+        ),
+    );
     let report2 = acc
         .import_csv_files_and_save(&[fresh], &ImportOptions::default())
         .expect("fresh import");

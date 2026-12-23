@@ -280,10 +280,7 @@ mod tests {
         model.envelopes[1].weight = 1;
         assert_eq!(
             model.build_spec(),
-            AssignSpec::Weighted(vec![
-                ("groceries".to_string(), 3),
-                ("gas".to_string(), 1)
-            ])
+            AssignSpec::Weighted(vec![("groceries".to_string(), 3), ("gas".to_string(), 1)])
         );
     }
 
@@ -295,7 +292,10 @@ mod tests {
         model.envelopes[0].amount = Money::from_minor_units(-3000);
         assert_eq!(
             model.build_spec(),
-            AssignSpec::Amounts(vec![("groceries".to_string(), Money::from_minor_units(-3000))])
+            AssignSpec::Amounts(vec![(
+                "groceries".to_string(),
+                Money::from_minor_units(-3000)
+            )])
         );
     }
 
@@ -324,8 +324,13 @@ mod tests {
         model.mode = AssignMode::Amounts;
         model.toggle("groceries");
         model.envelopes[0].amount = Money::from_minor_units(-100);
-        let err = model.preview(Money::from_minor_units(-4210)).expect_err("mismatch");
-        assert!(err.to_lowercase().contains("sum") || err.contains("amount"), "{err}");
+        let err = model
+            .preview(Money::from_minor_units(-4210))
+            .expect_err("mismatch");
+        assert!(
+            err.to_lowercase().contains("sum") || err.contains("amount"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -334,14 +339,18 @@ mod tests {
         model.mode = AssignMode::Weighted;
         model.toggle("groceries");
         model.envelopes[0].weight = 0;
-        let err = model.preview(Money::from_minor_units(1000)).expect_err("zero weight");
+        let err = model
+            .preview(Money::from_minor_units(1000))
+            .expect_err("zero weight");
         assert!(!err.is_empty());
     }
 
     #[test]
     fn preview_empty_selection_is_a_readable_error() {
         let model = two_envelopes();
-        let err = model.preview(Money::from_minor_units(1000)).expect_err("empty");
+        let err = model
+            .preview(Money::from_minor_units(1000))
+            .expect_err("empty");
         assert!(!err.is_empty());
     }
 

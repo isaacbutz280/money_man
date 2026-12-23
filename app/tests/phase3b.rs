@@ -120,19 +120,32 @@ fn verbose_output_shows_warning_details() {
 
     // -1000 minor over 3 buckets: share -333, allocated -999, leftover -1.
     let quiet = report.render(false);
-    assert!(quiet.contains("allocation_sum_mismatch: 1"), "got:\\n{}", quiet);
+    assert!(
+        quiet.contains("allocation_sum_mismatch: 1"),
+        "got:\\n{}",
+        quiet
+    );
     assert!(quiet.contains("(unallocated $-0.01)"), "got:\\n{}", quiet);
-    assert!(!quiet.contains("Split Vendor Co"), "quiet leaked a description:\\n{}", quiet);
+    assert!(
+        !quiet.contains("Split Vendor Co"),
+        "quiet leaked a description:\\n{}",
+        quiet
+    );
     assert!(
         !quiet.contains("garbage line without pipes"),
         "quiet leaked an un-migratable description:\\n{}",
         quiet
     );
-    assert!(!quiet.contains("BankTransaction {"), "quiet contains a Debug dump:\\n{}", quiet);
+    assert!(
+        !quiet.contains("BankTransaction {"),
+        "quiet contains a Debug dump:\\n{}",
+        quiet
+    );
 
     let verbose = report.render(true);
     assert!(
-        verbose.contains("2023-01-12 | Split Vendor Co | $-10.00 | 3 bucket(s) | leftover -1 minor"),
+        verbose
+            .contains("2023-01-12 | Split Vendor Co | $-10.00 | 3 bucket(s) | leftover -1 minor"),
         "missing compact mismatch line:\\n{}",
         verbose
     );
@@ -218,7 +231,10 @@ fn fixture_counts_one_duplicate_one_split_three_ignore() {
 fn deterministic_across_runs() {
     let (src1, dst1, r1) = migrate_fixture("det_a");
     let (src2, dst2, r2) = migrate_fixture("det_b");
-    assert_eq!(fs::read(&dst1).expect("read dst1"), fs::read(&dst2).expect("read dst2"));
+    assert_eq!(
+        fs::read(&dst1).expect("read dst1"),
+        fs::read(&dst2).expect("read dst2")
+    );
     let mut r1n = r1.clone();
     r1n.source_path = r2.source_path.clone();
     r1n.destination_path = r2.destination_path.clone();

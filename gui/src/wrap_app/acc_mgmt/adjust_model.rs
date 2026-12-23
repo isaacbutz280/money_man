@@ -153,7 +153,9 @@ mod tests {
         assert_eq!(req.note.as_deref(), Some("counted cash"));
 
         // Setting below the current balance yields a negative delta.
-        let req = model(AdjustMode::SetBalance, "4.00", "").build(money(10)).expect("valid");
+        let req = model(AdjustMode::SetBalance, "4.00", "")
+            .build(money(10))
+            .expect("valid");
         assert_eq!(req.delta, money(-6));
     }
 
@@ -167,7 +169,9 @@ mod tests {
 
     #[test]
     fn garbage_amount_gets_the_parse_hint() {
-        let err = model(AdjustMode::SetBalance, "abc", "").build(money(10)).expect_err("garbage");
+        let err = model(AdjustMode::SetBalance, "abc", "")
+            .build(money(10))
+            .expect_err("garbage");
         assert_eq!(err, "Enter an amount like 25.00");
     }
 

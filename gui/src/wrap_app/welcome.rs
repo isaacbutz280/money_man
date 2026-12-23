@@ -24,7 +24,9 @@ fn open_account(path: &Path, session: &mut Session) -> Option<Box<dyn Content>> 
             None
         }
         Err(e) => {
-            session.status.set_error(format!("Could not open account: {e}"));
+            session
+                .status
+                .set_error(format!("Could not open account: {e}"));
             None
         }
     }
@@ -63,9 +65,11 @@ fn run_migration(session: &mut Session) -> Result<Option<(String, PathBuf)>, Str
         },
     ) {
         Ok(report) => {
-            session
-                .status
-                .set_info(format!("Migrated {} -> {}", source.display(), dest.display()));
+            session.status.set_info(format!(
+                "Migrated {} -> {}",
+                source.display(),
+                dest.display()
+            ));
             Ok(Some((report.render(false), dest)))
         }
         Err(e) => Err(format!("Migration failed: {e}")),
@@ -112,11 +116,7 @@ impl Content for Welcome {
                 // 1) Open the last account, when one is remembered and still
                 //    present on disk.
                 if let Some(path) = session.prefs.last_path.clone() {
-                    if path.is_file()
-                        && ui
-                            .button(format!("Open {}", path.display()))
-                            .clicked()
-                    {
+                    if path.is_file() && ui.button(format!("Open {}", path.display())).clicked() {
                         res = open_account(&path, session);
                     }
                 }
@@ -211,7 +211,7 @@ impl Content for Welcome {
 mod tests {
     use super::*;
     use crate::prefs::Prefs;
-    use crate::status::{StatusKind, StatusBar};
+    use crate::status::{StatusBar, StatusKind};
 
     /// A session that never touches the real config directory.
     fn test_session() -> Session {

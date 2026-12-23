@@ -589,8 +589,7 @@ impl Account {
                 report.already_known += 1;
                 continue;
             }
-            let tx =
-                transaction::Transaction::new(row.date, row.description.clone(), row.amount);
+            let tx = transaction::Transaction::new(row.date, row.description.clone(), row.amount);
             self.port.catalog_pending_transaction(id, tx);
             report.imported += 1;
         }
@@ -673,18 +672,12 @@ impl Account {
                 ..
             } => {
                 let tx = self.port.view_transactions().get(tx_id.as_str())?;
-                if !matches!(
-                    tx,
-                    transaction::Transaction::EnvelopeTransfer { .. }
-                ) {
+                if !matches!(tx, transaction::Transaction::EnvelopeTransfer { .. }) {
                     return None;
                 }
                 let from_name = self.envelope_name(from_envelope_id);
                 let to_name = self.envelope_name(to_envelope_id);
-                let description = format!(
-                    "Transfer {} {} -> {}",
-                    amount, from_name, to_name
-                );
+                let description = format!("Transfer {} {} -> {}", amount, from_name, to_name);
                 let from_delta = amount.checked_neg().unwrap_or(Money::ZERO);
                 Some(undo::UndoSummary {
                     kind: undo::UndoKind::Transfer,
@@ -811,14 +804,12 @@ impl Account {
                 .view_vopes()
                 .get(env_id)
                 .ok_or_else(|| AssignError::UnknownEnvelope(env_id.clone()))?;
-            env.actual_amount
-                .checked_add(share)
-                .ok_or_else(|| {
-                    AssignError::OverflowOrInvalid(format!(
-                        "envelope {:?} balance would overflow",
-                        env_id
-                    ))
-                })?;
+            env.actual_amount.checked_add(share).ok_or_else(|| {
+                AssignError::OverflowOrInvalid(format!(
+                    "envelope {:?} balance would overflow",
+                    env_id
+                ))
+            })?;
         }
         if plan.ignore {
             self.port
@@ -826,7 +817,9 @@ impl Account {
                 .actual_amount
                 .checked_add(&amount)
                 .ok_or_else(|| {
-                    AssignError::OverflowOrInvalid("ignore bucket balance would overflow".to_string())
+                    AssignError::OverflowOrInvalid(
+                        "ignore bucket balance would overflow".to_string(),
+                    )
                 })?;
         }
 
@@ -834,8 +827,14 @@ impl Account {
         let note = normalize_note(note);
         let allocations = plan.shares.clone();
         let ignored = plan.ignore;
-        self.port
-            .apply_assignment(tx_id, &plan, user, &now.to_rfc3339(), note, portfolio::TxState::Pending);
+        self.port.apply_assignment(
+            tx_id,
+            &plan,
+            user,
+            &now.to_rfc3339(),
+            note,
+            portfolio::TxState::Pending,
+        );
         Ok(AssignOutcome {
             transaction_id: tx_id.to_string(),
             allocations,
@@ -931,8 +930,13 @@ impl Account {
             }
         }
         // ---- mutate: plan == None means "return to pending" ----
-        self.port
-            .replace_assignment(tx_id, None, user, &now.to_rfc3339(), portfolio::NoteChange::Leave)?;
+        self.port.replace_assignment(
+            tx_id,
+            None,
+            user,
+            &now.to_rfc3339(),
+            portfolio::NoteChange::Leave,
+        )?;
         Ok(AssignOutcome {
             transaction_id: tx_id.to_string(),
             allocations: Vec::new(),
@@ -984,9 +988,7 @@ impl Account {
             .clone();
         let to_name = vopes
             .get(to_envelope_id)
-            .ok_or_else(|| {
-                operation::OperationError::UnknownEnvelope(to_envelope_id.to_string())
-            })?
+            .ok_or_else(|| operation::OperationError::UnknownEnvelope(to_envelope_id.to_string()))?
             .name
             .clone();
         if let Some(user) = performed_by {
@@ -1007,8 +1009,7 @@ impl Account {
             performed_at: now.to_rfc3339(),
             note: normalize_note(note),
         };
-        self.port
-            .apply_envelope_transfer(tx_id.clone(), transfer)?;
+        self.port.apply_envelope_transfer(tx_id.clone(), transfer)?;
         Ok(tx_id)
     }
 
@@ -1038,9 +1039,7 @@ impl Account {
             .port
             .view_vopes()
             .get(envelope_id)
-            .ok_or_else(|| {
-                operation::OperationError::UnknownEnvelope(envelope_id.to_string())
-            })?
+            .ok_or_else(|| operation::OperationError::UnknownEnvelope(envelope_id.to_string()))?
             .name
             .clone();
         if let Some(user) = performed_by {
@@ -1130,10 +1129,7 @@ impl Account {
     /// [`envelope::EnvelopeError::NotEmpty`]). The rest keeps its order.
     /// The entire undo stack is cleared as part of the deletion, so no undo
     /// entry can reference the removed envelope.
-    pub fn remove_envelope(
-        &mut self,
-        envelope_id: &str,
-    ) -> Result<(), envelope::EnvelopeError> {
+    pub fn remove_envelope(&mut self, envelope_id: &str) -> Result<(), envelope::EnvelopeError> {
         self.port.remove_envelope(envelope_id)
     }
 
@@ -1205,8 +1201,7 @@ impl Account {
 
 /// Notes normalize to `None` when empty or whitespace-only.
 fn normalize_note(note: Option<String>) -> Option<String> {
-    note.map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
+    note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 /// Atomically writes `bytes` to `acc_path`.

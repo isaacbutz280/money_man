@@ -230,14 +230,20 @@ mod tests {
 
     #[test]
     fn even_split_positive_and_negative_sum_exactly() {
-        let shares = compute_shares(m(1000), &AssignSpec::Even(vec!["a".into(), "b".into(), "c".into()]))
-            .expect("ok");
+        let shares = compute_shares(
+            m(1000),
+            &AssignSpec::Even(vec!["a".into(), "b".into(), "c".into()]),
+        )
+        .expect("ok");
         let units: Vec<i64> = shares.iter().map(|(_, x)| x.minor_units()).collect();
         assert_eq!(units, vec![334, 333, 333]); // ties -> earliest entry
         assert_eq!(units.iter().sum::<i64>(), 1000);
 
-        let shares = compute_shares(m(-1000), &AssignSpec::Even(vec!["a".into(), "b".into(), "c".into()]))
-            .expect("ok");
+        let shares = compute_shares(
+            m(-1000),
+            &AssignSpec::Even(vec!["a".into(), "b".into(), "c".into()]),
+        )
+        .expect("ok");
         let units: Vec<i64> = shares.iter().map(|(_, x)| x.minor_units()).collect();
         assert_eq!(units, vec![-334, -333, -333]);
         assert_eq!(units.iter().sum::<i64>(), -1000);
@@ -288,10 +294,7 @@ mod tests {
             Err(AssignError::EmptySelection)
         ));
         assert!(matches!(
-            compute_shares(
-                m(100),
-                &AssignSpec::Even(vec!["a".into(), "a".into()])
-            ),
+            compute_shares(m(100), &AssignSpec::Even(vec!["a".into(), "a".into()])),
             Err(AssignError::DuplicateEnvelopeInSelection(_))
         ));
         assert!(matches!(

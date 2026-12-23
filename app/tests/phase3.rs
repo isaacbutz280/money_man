@@ -19,8 +19,8 @@ fn fixture(name: &str) -> PathBuf {
 
 #[test]
 fn parse_bank_sample_fixture_rows_and_errors() {
-    let parsed = import::parse_bank_csv_path(&fixture("bank_sample.csv"))
-        .expect("fixture must be readable");
+    let parsed =
+        import::parse_bank_csv_path(&fixture("bank_sample.csv")).expect("fixture must be readable");
 
     // 8 data rows: 4 usable, 4 rejected.
     assert_eq!(parsed.rows.len(), 4, "rows: {:?}", parsed.rows);
@@ -45,10 +45,26 @@ fn parse_bank_sample_fixture_rows_and_errors() {
     assert_eq!(parsed.rows[3].amount.minor_units(), -475);
 
     // Error messages mention the problem kind.
-    assert!(parsed.errors[0].message.contains("date"), "{:?}", parsed.errors[0]);
-    assert!(parsed.errors[1].message.contains("amount"), "{:?}", parsed.errors[1]);
-    assert!(parsed.errors[2].message.contains("3 columns"), "{:?}", parsed.errors[2]);
-    assert!(parsed.errors[3].message.contains("description"), "{:?}", parsed.errors[3]);
+    assert!(
+        parsed.errors[0].message.contains("date"),
+        "{:?}",
+        parsed.errors[0]
+    );
+    assert!(
+        parsed.errors[1].message.contains("amount"),
+        "{:?}",
+        parsed.errors[1]
+    );
+    assert!(
+        parsed.errors[2].message.contains("3 columns"),
+        "{:?}",
+        parsed.errors[2]
+    );
+    assert!(
+        parsed.errors[3].message.contains("description"),
+        "{:?}",
+        parsed.errors[3]
+    );
 
     // A bad amount is NEVER coerced to zero: no row has a zero amount from
     // the bad rows (all zero-free usable rows keep their real amounts).
@@ -82,7 +98,9 @@ fn parse_bank_csv_path_missing_file_is_top_level_err() {
     let err = import::parse_bank_csv_path(&missing).expect_err("must fail");
     assert!(matches!(err, ImportError::UnreadableFile { .. }));
     // Display is implemented and mentions the path.
-    assert!(err.to_string().contains("money_man_phase3_no_such_file.csv"));
+    assert!(err
+        .to_string()
+        .contains("money_man_phase3_no_such_file.csv"));
 }
 
 #[test]
@@ -164,7 +182,10 @@ fn import_fixture_populates_pending_queue_and_is_clean() {
     // Pending queue holds exactly the 4 imported ids.
     assert_eq!(acc.pending_ids().len(), 4);
     for id in acc.pending_ids() {
-        assert!(acc.get_transaction(id).is_some(), "pending id {id} must exist");
+        assert!(
+            acc.get_transaction(id).is_some(),
+            "pending id {id} must exist"
+        );
     }
     assert_clean(&acc);
     let _ = std::fs::remove_dir_all(&dir);
@@ -232,7 +253,10 @@ fn pending_queue_is_oldest_first_by_date_then_id() {
         .iter()
         .map(|id| acc.get_transaction(id).expect("exists").date().to_string())
         .collect();
-    assert_eq!(dates, vec!["2024-01-01", "2024-02-01", "2024-02-01", "2024-03-01"]);
+    assert_eq!(
+        dates,
+        vec!["2024-01-01", "2024-02-01", "2024-02-01", "2024-03-01"]
+    );
     // Same-date tie broken by id ascending.
     let middle: Vec<&String> = ids[1..3]
         .iter()
@@ -323,9 +347,7 @@ fn previously_ignored_row_is_already_known_on_reimport() {
 fn row_errors_do_not_block_valid_rows() {
     let dir = temp_dir("import_errors");
     let mut acc = open_empty_account(&dir);
-    let report = acc
-        .import_csv(&fixture("bank_sample.csv"))
-        .expect("import");
+    let report = acc.import_csv(&fixture("bank_sample.csv")).expect("import");
     // 4 bad rows did not prevent the 4 good rows from importing.
     assert_eq!(report.row_errors.len(), 4);
     assert_eq!(report.imported, 4);
@@ -339,7 +361,10 @@ fn import_missing_file_is_top_level_err() {
     let mut acc = open_empty_account(&dir);
     let missing = dir.join("no_such_file.csv");
     let err = acc.import_csv(&missing).expect_err("must fail");
-    assert!(matches!(err, app::import::ImportError::UnreadableFile { .. }));
+    assert!(matches!(
+        err,
+        app::import::ImportError::UnreadableFile { .. }
+    ));
     assert_eq!(acc.pending_ids().len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -500,12 +525,7 @@ fn snapshot(acc: &Account) -> String {
 fn assign_even_split_updates_balances_indexes_and_pending() {
     let dir = temp_dir("assign_even");
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 40000), ("Gas", 20000)]);
-    let ids = import_lines(
-        &mut acc,
-        &dir,
-        "even.csv",
-        &["03/01/2024,Split Me,-10.00"],
-    );
+    let ids = import_lines(&mut acc, &dir, "even.csv", &["03/01/2024,Split Me,-10.00"]);
     let id = ids[0].clone();
 
     let outcome = acc
@@ -533,8 +553,14 @@ fn assign_even_split_updates_balances_indexes_and_pending() {
         vopes.get("groceries").unwrap().actual_amount,
         Money::from_minor_units(-500)
     );
-    assert_eq!(vopes.get("gas").unwrap().actual_amount, Money::from_minor_units(-500));
-    assert_eq!(vopes.get("groceries").unwrap().transaction_ids, vec![id.clone()]);
+    assert_eq!(
+        vopes.get("gas").unwrap().actual_amount,
+        Money::from_minor_units(-500)
+    );
+    assert_eq!(
+        vopes.get("groceries").unwrap().transaction_ids,
+        vec![id.clone()]
+    );
     assert_eq!(vopes.get("gas").unwrap().transaction_ids, vec![id.clone()]);
 
     // Allocations carry (empty) attribution and sum to the transaction.
@@ -571,7 +597,11 @@ fn assign_weighted_split_uses_largest_remainder() {
     assert_eq!(allocs["groceries"].amount, Money::from_minor_units(-750));
     assert_eq!(allocs["gas"].amount, Money::from_minor_units(-250));
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").unwrap().actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .unwrap()
+            .actual_amount,
         Money::from_minor_units(-750)
     );
     assert_clean(&acc);
@@ -652,7 +682,11 @@ fn assign_ignore_routes_to_ignore_bucket() {
     assert!(bank_allocs(&acc, &id).is_empty());
     // No envelope touched.
     assert_eq!(
-        acc.get_portfolio().view_vopes().get("groceries").unwrap().actual_amount,
+        acc.get_portfolio()
+            .view_vopes()
+            .get("groceries")
+            .unwrap()
+            .actual_amount,
         Money::ZERO
     );
     assert!(acc.pending_ids().is_empty());
@@ -665,12 +699,7 @@ fn assign_stores_note_and_attribution() {
     let dir = temp_dir("assign_note");
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0)]);
     acc.add_user("u1", "butz", "Butz").expect("add user");
-    let ids = import_lines(
-        &mut acc,
-        &dir,
-        "note.csv",
-        &["03/05/2024,Noted Buy,-4.00"],
-    );
+    let ids = import_lines(&mut acc, &dir, "note.csv", &["03/05/2024,Noted Buy,-4.00"]);
     let id = ids[0].clone();
 
     acc.assign_transaction_v2(
@@ -684,7 +713,10 @@ fn assign_stores_note_and_attribution() {
 
     let alloc = &bank_allocs(&acc, &id)["groceries"];
     assert_eq!(alloc.assigned_by.as_deref(), Some("u1"));
-    assert_eq!(alloc.assigned_at.as_deref(), Some("2024-03-01T12:00:00+00:00"));
+    assert_eq!(
+        alloc.assigned_at.as_deref(),
+        Some("2024-03-01T12:00:00+00:00")
+    );
     // Note trimmed and stored.
     assert_eq!(bank_note(&acc, &id).as_deref(), Some("weekly shop"));
     assert_clean(&acc);
@@ -695,12 +727,7 @@ fn assign_stores_note_and_attribution() {
 fn assign_twice_is_rejected_and_state_unchanged() {
     let dir = temp_dir("assign_twice");
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0)]);
-    let ids = import_lines(
-        &mut acc,
-        &dir,
-        "twice.csv",
-        &["03/06/2024,Once Only,-2.00"],
-    );
+    let ids = import_lines(&mut acc, &dir, "twice.csv", &["03/06/2024,Once Only,-2.00"]);
     let id = ids[0].clone();
     acc.assign_transaction_v2(
         &id,
@@ -730,12 +757,7 @@ fn assign_twice_is_rejected_and_state_unchanged() {
 fn assign_error_variants_leave_state_unchanged() {
     let dir = temp_dir("assign_errors");
     let mut acc = account_with_envelopes(&dir, &[("Groceries", 0), ("Gas", 0)]);
-    let ids = import_lines(
-        &mut acc,
-        &dir,
-        "errs.csv",
-        &["03/07/2024,Untouched,-2.00"],
-    );
+    let ids = import_lines(&mut acc, &dir, "errs.csv", &["03/07/2024,Untouched,-2.00"]);
     let id = ids[0].clone();
     let before = snapshot(&acc);
 
@@ -791,10 +813,7 @@ fn assign_error_variants_leave_state_unchanged() {
             now_utc(),
         )
         .expect_err("duplicate envelope");
-    assert!(matches!(
-        err,
-        AssignError::DuplicateEnvelopeInSelection(_)
-    ));
+    assert!(matches!(err, AssignError::DuplicateEnvelopeInSelection(_)));
 
     // Zero total weight.
     let err = acc
@@ -930,10 +949,7 @@ fn assigned_state_survives_save_and_open() {
 #[test]
 fn envelope_actual_equals_sum_of_allocations() {
     let dir = temp_dir("assign_identity");
-    let mut acc = account_with_envelopes(
-        &dir,
-        &[("Groceries", 0), ("Gas", 0), ("Fun", 0)],
-    );
+    let mut acc = account_with_envelopes(&dir, &[("Groceries", 0), ("Gas", 0), ("Fun", 0)]);
     let ids = import_lines(
         &mut acc,
         &dir,
@@ -987,7 +1003,11 @@ fn envelope_actual_equals_sum_of_allocations() {
     }
     // Ignore bucket mirrors its own allocations.
     let ignore = acc.get_portfolio().view_ignore();
-    let ignore_sum: i64 = ignore.allocations.iter().map(|a| a.amount.minor_units()).sum();
+    let ignore_sum: i64 = ignore
+        .allocations
+        .iter()
+        .map(|a| a.amount.minor_units())
+        .sum();
     assert_eq!(ignore.actual_amount.minor_units(), ignore_sum);
     assert_clean(&acc);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1005,10 +1025,12 @@ fn set_note_normalizes_empty_and_reports_unknown() {
     );
     let id = ids[0].clone();
 
-    acc.set_note(&id, Some("hello".to_string())).expect("set note");
+    acc.set_note(&id, Some("hello".to_string()))
+        .expect("set note");
     assert_eq!(bank_note(&acc, &id).as_deref(), Some("hello"));
     // Whitespace-only normalizes to None.
-    acc.set_note(&id, Some("   ".to_string())).expect("clear note");
+    acc.set_note(&id, Some("   ".to_string()))
+        .expect("clear note");
     assert_eq!(bank_note(&acc, &id), None);
     // Unknown transaction.
     let err = acc
@@ -1028,7 +1050,9 @@ fn add_user_validates_and_users_accessor_works() {
     let err = acc.add_user("", "x", "Y").expect_err("empty id");
     assert!(err.to_string().contains("empty"));
     acc.add_user("u1", "butz", "Butz").expect("add user");
-    let err = acc.add_user("u1", "other", "Other").expect_err("duplicate id");
+    let err = acc
+        .add_user("u1", "other", "Other")
+        .expect_err("duplicate id");
     assert!(err.to_string().contains("already exists"));
 
     assert_eq!(acc.users().len(), 1);
