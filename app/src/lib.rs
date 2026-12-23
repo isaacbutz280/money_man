@@ -747,6 +747,25 @@ impl Account {
         self.port.view_transactions().get(id)
     }
 
+    /// Resolves the budgets of a [`AssignSpec::ByBudget`] selection (Phase
+    /// 8). Reports [`AssignError::UnknownEnvelope`] for ids that do not
+    /// exist; nothing mutates.
+    fn resolve_budget_selection(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, Money)>, AssignError> {
+        let mut budgets = Vec::with_capacity(ids.len());
+        for id in ids {
+            let env = self
+                .port
+                .view_vopes()
+                .get(id)
+                .ok_or_else(|| AssignError::UnknownEnvelope(id.clone()))?;
+            budgets.push((id.clone(), env.budget));
+        }
+        Ok(budgets)
+    }
+
     /// Assigns a pending transaction (Phase 3).
     ///
     /// Validate-then-mutate, all-or-nothing: every precondition (transaction
@@ -791,10 +810,20 @@ impl Account {
                 shares: Vec::new(),
                 ignore: true,
             },
-            _ => AssignPlan {
-                shares: assign::compute_shares(amount, &spec)?,
-                ignore: false,
-            },
+            AssignSpec::ByBudget(ids) => {
+                // Budgets are resolved at assignment time (Phase 8).
+                let budgets = self.resolve_budget_selection(ids)?;
+                AssignPlan {
+                    shares: assign::compute_shares_for_account(amount, &spec, &budgets)?,
+                    ignore: false,
+                }
+            }
+            AssignSpec::Even(_) | AssignSpec::Weighted(_) | AssignSpec::Amounts(_) => {
+                AssignPlan {
+                    shares: assign::compute_shares_for_account(amount, &spec, &[])?,
+                    ignore: false,
+                }
+            }
         };
 
         // Envelope existence and overflow are checked before anything moves.
@@ -879,10 +908,20 @@ impl Account {
                 shares: Vec::new(),
                 ignore: true,
             },
-            _ => AssignPlan {
-                shares: assign::compute_shares(amount, &spec)?,
-                ignore: false,
-            },
+            AssignSpec::ByBudget(ids) => {
+                // Budgets are resolved at assignment time (Phase 8).
+                let budgets = self.resolve_budget_selection(ids)?;
+                AssignPlan {
+                    shares: assign::compute_shares_for_account(amount, &spec, &budgets)?,
+                    ignore: false,
+                }
+            }
+            AssignSpec::Even(_) | AssignSpec::Weighted(_) | AssignSpec::Amounts(_) => {
+                AssignPlan {
+                    shares: assign::compute_shares_for_account(amount, &spec, &[])?,
+                    ignore: false,
+                }
+            }
         };
         let note_change = match note {
             None => portfolio::NoteChange::Leave,
