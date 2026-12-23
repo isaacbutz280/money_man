@@ -818,12 +818,10 @@ impl Account {
                     ignore: false,
                 }
             }
-            AssignSpec::Even(_) | AssignSpec::Weighted(_) | AssignSpec::Amounts(_) => {
-                AssignPlan {
-                    shares: assign::compute_shares_for_account(amount, &spec, &[])?,
-                    ignore: false,
-                }
-            }
+            AssignSpec::Even(_) | AssignSpec::Weighted(_) | AssignSpec::Amounts(_) => AssignPlan {
+                shares: assign::compute_shares_for_account(amount, &spec, &[])?,
+                ignore: false,
+            },
         };
 
         // Envelope existence and overflow are checked before anything moves.
@@ -916,12 +914,10 @@ impl Account {
                     ignore: false,
                 }
             }
-            AssignSpec::Even(_) | AssignSpec::Weighted(_) | AssignSpec::Amounts(_) => {
-                AssignPlan {
-                    shares: assign::compute_shares_for_account(amount, &spec, &[])?,
-                    ignore: false,
-                }
-            }
+            AssignSpec::Even(_) | AssignSpec::Weighted(_) | AssignSpec::Amounts(_) => AssignPlan {
+                shares: assign::compute_shares_for_account(amount, &spec, &[])?,
+                ignore: false,
+            },
         };
         let note_change = match note {
             None => portfolio::NoteChange::Leave,

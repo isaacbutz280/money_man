@@ -278,9 +278,9 @@ pub fn preview_budget_shares(
     }
     let mut total = Money::ZERO;
     for (_, budget) in envelopes {
-        total = total.checked_add(budget).ok_or_else(|| {
-            AssignError::OverflowOrInvalid("total budget overflows".to_string())
-        })?;
+        total = total
+            .checked_add(budget)
+            .ok_or_else(|| AssignError::OverflowOrInvalid("total budget overflows".to_string()))?;
     }
     if total.is_zero() {
         return Err(AssignError::NoBudget);

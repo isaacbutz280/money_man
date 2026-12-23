@@ -86,7 +86,10 @@ fn setup(dir: &Path, envelopes: &[(&str, i64)], amount: i64) -> (Account, String
 
 fn assert_clean(acc: &Account) {
     let report = app::validation::validate_account(acc);
-    assert!(report.is_clean(), "account must be validation-clean: {report}");
+    assert!(
+        report.is_clean(),
+        "account must be validation-clean: {report}"
+    );
 }
 
 /// Serialized form used for byte-identical comparisons on refused ops.
@@ -107,9 +110,19 @@ fn shares_minor(shares: &[(String, Money)]) -> Vec<i64> {
 #[test]
 fn budget_share_500_300_200_on_100() {
     let dir = temp_dir("ex_500_300_200");
-    let (mut acc, tx) = setup(&dir, &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)], 10000);
+    let (mut acc, tx) = setup(
+        &dir,
+        &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)],
+        10000,
+    );
     let outcome = acc
-        .assign_transaction_v2(&tx, by_budget(&["mortgate", "gas", "ring"]), None, None, fixed_now())
+        .assign_transaction_v2(
+            &tx,
+            by_budget(&["mortgate", "gas", "ring"]),
+            None,
+            None,
+            fixed_now(),
+        )
         .expect("budget-share assign must succeed");
     // Id order: gas (30%), mortgate (50%), ring (20%).
     assert_eq!(
@@ -125,7 +138,13 @@ fn budget_share_300_200_on_100() {
     let dir = temp_dir("ex_300_200");
     let (mut acc, tx) = setup(&dir, &[("mortgate", 30000), ("gas", 20000)], 10000);
     let outcome = acc
-        .assign_transaction_v2(&tx, by_budget(&["mortgate", "gas"]), None, None, fixed_now())
+        .assign_transaction_v2(
+            &tx,
+            by_budget(&["mortgate", "gas"]),
+            None,
+            None,
+            fixed_now(),
+        )
         .expect("budget-share assign must succeed");
     // Id order: gas (40%), mortgate (60%).
     assert_eq!(shares_minor(&outcome.allocations), vec![4000, 6000]);
@@ -137,7 +156,13 @@ fn budget_share_500_0_on_100() {
     let dir = temp_dir("ex_500_0");
     let (mut acc, tx) = setup(&dir, &[("mortgate", 50000), ("gas", 0)], 10000);
     let outcome = acc
-        .assign_transaction_v2(&tx, by_budget(&["mortgate", "gas"]), None, None, fixed_now())
+        .assign_transaction_v2(
+            &tx,
+            by_budget(&["mortgate", "gas"]),
+            None,
+            None,
+            fixed_now(),
+        )
         .expect("budget-share assign must succeed");
     // gas has no budget, so it must receive nothing. Id order: gas, mortgate.
     assert_eq!(shares_minor(&outcome.allocations), vec![0, 10000]);
@@ -147,11 +172,24 @@ fn budget_share_500_0_on_100() {
 #[test]
 fn budget_share_negative_amount() {
     let dir = temp_dir("neg_amount");
-    let (mut acc, tx) = setup(&dir, &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)], -10000);
+    let (mut acc, tx) = setup(
+        &dir,
+        &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)],
+        -10000,
+    );
     let outcome = acc
-        .assign_transaction_v2(&tx, by_budget(&["mortgate", "gas", "ring"]), None, None, fixed_now())
+        .assign_transaction_v2(
+            &tx,
+            by_budget(&["mortgate", "gas", "ring"]),
+            None,
+            None,
+            fixed_now(),
+        )
         .expect("negative budget-share assign must succeed");
-    assert_eq!(shares_minor(&outcome.allocations), vec![-3000, -5000, -2000]);
+    assert_eq!(
+        shares_minor(&outcome.allocations),
+        vec![-3000, -5000, -2000]
+    );
     assert_clean(&acc);
 }
 
@@ -171,8 +209,11 @@ fn budget_share_cent_over_500_0() {
 #[test]
 fn budget_share_three_equal_on_10_id_order() {
     let dir = temp_dir("three_equal");
-    let (mut acc, tx) =
-        setup(&dir, &[("alpha", 10000), ("beta", 10000), ("gamma", 10000)], 1000);
+    let (mut acc, tx) = setup(
+        &dir,
+        &[("alpha", 10000), ("beta", 10000), ("gamma", 10000)],
+        1000,
+    );
     let outcome = acc
         .assign_transaction_v2(
             &tx,
@@ -202,7 +243,11 @@ fn budget_share_all_zero_refused_json_identical() {
         .assign_transaction_v2(&tx, by_budget(&["a", "b"]), None, None, fixed_now())
         .expect_err("all-zero budgets must be refused");
     assert_eq!(err, AssignError::NoBudget);
-    assert_eq!(serialize(&acc), before, "refused op must not mutate the account");
+    assert_eq!(
+        serialize(&acc),
+        before,
+        "refused op must not mutate the account"
+    );
     // The transaction is still pending.
     assert_eq!(acc.pending_ids(), &[tx.as_str()]);
 }
@@ -216,7 +261,11 @@ fn budget_share_negative_budget_refused_json_identical() {
         .assign_transaction_v2(&tx, by_budget(&["ok", "neg"]), None, None, fixed_now())
         .expect_err("negative budget must be refused");
     assert_eq!(err, AssignError::InvalidBudget("neg".to_string()));
-    assert_eq!(serialize(&acc), before, "refused op must not mutate the account");
+    assert_eq!(
+        serialize(&acc),
+        before,
+        "refused op must not mutate the account"
+    );
 }
 
 #[test]
@@ -228,7 +277,11 @@ fn budget_share_unknown_envelope_refused_json_identical() {
         .assign_transaction_v2(&tx, by_budget(&["a", "nope"]), None, None, fixed_now())
         .expect_err("unknown envelope must be refused");
     assert_eq!(err, AssignError::UnknownEnvelope("nope".to_string()));
-    assert_eq!(serialize(&acc), before, "refused op must not mutate the account");
+    assert_eq!(
+        serialize(&acc),
+        before,
+        "refused op must not mutate the account"
+    );
 }
 
 #[test]
@@ -243,7 +296,11 @@ fn budget_share_duplicate_selection_refused_json_identical() {
         err,
         AssignError::DuplicateEnvelopeInSelection("a".to_string())
     );
-    assert_eq!(serialize(&acc), before, "refused op must not mutate the account");
+    assert_eq!(
+        serialize(&acc),
+        before,
+        "refused op must not mutate the account"
+    );
 }
 
 #[test]
@@ -261,7 +318,11 @@ fn budget_share_empty_selection_refused() {
 #[test]
 fn budget_share_via_reassign_transaction() {
     let dir = temp_dir("reassign");
-    let (mut acc, tx) = setup(&dir, &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)], 10000);
+    let (mut acc, tx) = setup(
+        &dir,
+        &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)],
+        10000,
+    );
     acc.assign_transaction_v2(
         &tx,
         by_budget(&["mortgate", "gas", "ring"]),
@@ -276,7 +337,13 @@ fn budget_share_via_reassign_transaction() {
     acc.set_envelope_budget("gas", Money::from_minor_units(0))
         .expect("budget change");
     let outcome = acc
-        .reassign_transaction(&tx, by_budget(&["mortgate", "ring"]), None, None, fixed_now())
+        .reassign_transaction(
+            &tx,
+            by_budget(&["mortgate", "ring"]),
+            None,
+            None,
+            fixed_now(),
+        )
         .expect("reassign must succeed");
     // mortgate 50000 / (50000 + 20000) = 5/7 -> 7143; ring 2/7 -> 2857.
     assert_eq!(shares_minor(&outcome.allocations), vec![7143, 2857]);
@@ -293,8 +360,14 @@ fn budget_share_undo_restores_everything() {
         .iter()
         .map(|(_, e)| e.actual_amount.minor_units())
         .collect();
-    acc.assign_transaction_v2(&tx, by_budget(&["mortgate", "gas"]), None, None, fixed_now())
-        .expect("assign");
+    acc.assign_transaction_v2(
+        &tx,
+        by_budget(&["mortgate", "gas"]),
+        None,
+        None,
+        fixed_now(),
+    )
+    .expect("assign");
     acc.undo_last().expect("undo");
     let balances_after: Vec<i64> = acc
         .get_portfolio()
@@ -302,8 +375,15 @@ fn budget_share_undo_restores_everything() {
         .iter()
         .map(|(_, e)| e.actual_amount.minor_units())
         .collect();
-    assert_eq!(balances_before, balances_after, "undo must restore balances");
-    assert_eq!(acc.pending_ids(), &[tx.as_str()], "undo must re-pend the transaction");
+    assert_eq!(
+        balances_before, balances_after,
+        "undo must restore balances"
+    );
+    assert_eq!(
+        acc.pending_ids(),
+        &[tx.as_str()],
+        "undo must re-pend the transaction"
+    );
     // The transaction record is back to unallocated.
     match acc.get_transaction(&tx) {
         Some(Transaction::Bank(b)) => assert!(b.allocations.is_empty()),
@@ -333,11 +413,25 @@ fn budget_share_is_clean_after_every_op() {
 #[test]
 fn budget_change_after_assignment_keeps_allocations() {
     let dir = temp_dir("budget_change");
-    let (mut acc, tx) = setup(&dir, &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)], 10000);
+    let (mut acc, tx) = setup(
+        &dir,
+        &[("mortgate", 50000), ("gas", 30000), ("ring", 20000)],
+        10000,
+    );
     let outcome = acc
-        .assign_transaction_v2(&tx, by_budget(&["mortgate", "gas", "ring"]), None, None, fixed_now())
+        .assign_transaction_v2(
+            &tx,
+            by_budget(&["mortgate", "gas", "ring"]),
+            None,
+            None,
+            fixed_now(),
+        )
         .expect("assign");
-    let recorded: Vec<i64> = outcome.allocations.iter().map(|(_, m)| m.minor_units()).collect();
+    let recorded: Vec<i64> = outcome
+        .allocations
+        .iter()
+        .map(|(_, m)| m.minor_units())
+        .collect();
     assert_eq!(recorded, vec![3000, 5000, 2000]);
     // Changing budgets afterwards must never alter the recorded allocations.
     acc.set_envelope_budget("mortgate", Money::from_minor_units(99999))
@@ -348,9 +442,19 @@ fn budget_change_after_assignment_keeps_allocations() {
         Some(Transaction::Bank(b)) => {
             let amounts: Vec<i64> = ["gas", "mortgate", "ring"]
                 .iter()
-                .map(|id| b.allocations.get(*id).expect("allocation").amount.minor_units())
+                .map(|id| {
+                    b.allocations
+                        .get(*id)
+                        .expect("allocation")
+                        .amount
+                        .minor_units()
+                })
                 .collect();
-            assert_eq!(amounts, vec![3000, 5000, 2000], "past allocations must not change");
+            assert_eq!(
+                amounts,
+                vec![3000, 5000, 2000],
+                "past allocations must not change"
+            );
         }
         other => panic!("expected a bank transaction, got {other:?}"),
     }
@@ -388,10 +492,16 @@ fn preview_budget_shares_matches_account_path() {
         Money::from_minor_units(100),
     )
     .expect_err("duplicate ids must fail");
-    assert_eq!(err, AssignError::DuplicateEnvelopeInSelection("a".to_string()));
+    assert_eq!(
+        err,
+        AssignError::DuplicateEnvelopeInSelection("a".to_string())
+    );
     // Zero total budget.
     let err = assign::preview_budget_shares(
-        &[("a".to_string(), Money::ZERO), ("b".to_string(), Money::ZERO)],
+        &[
+            ("a".to_string(), Money::ZERO),
+            ("b".to_string(), Money::ZERO),
+        ],
         Money::from_minor_units(100),
     )
     .expect_err("all-zero budgets must fail");
