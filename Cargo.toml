@@ -5,3 +5,8 @@ members = [
     "app",
     "gui",
 ]
+
+# Defense in depth: release builds keep integer overflow checks on, so no
+# arithmetic in this workspace can silently wrap (Phase 2b step 4).
+[profile.release]
+overflow-checks = true

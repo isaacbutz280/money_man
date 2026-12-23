@@ -1,8 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
-use directories::{BaseDirs, ProjectDirs, UserDirs};
-use std::{io, path::PathBuf};
-
 fn config() -> eframe::NativeOptions {
     // Some logging and the likes
     {
@@ -17,9 +14,10 @@ fn config() -> eframe::NativeOptions {
     }
 
     eframe::NativeOptions {
-        #[cfg(feature = "wgpu")]
-        renderer: eframe::Renderer::Wgpu,
-
+        // NOTE: the old `#[cfg(feature = "wgpu")] renderer: ...Wgpu` line was
+        // removed in Phase 1: the `wgpu` feature does not exist in gui's
+        // Cargo.toml (it never compiled in, and triggered an unexpected-cfg
+        // warning). eframe's default renderer applies.
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         ..Default::default()
     }
@@ -29,11 +27,13 @@ fn main() {
     let options = config();
 
     env_logger::builder()
-     .filter_level(log::LevelFilter::Debug).init();
-   
+        .filter_level(log::LevelFilter::Debug)
+        .init();
 
-    eframe::run_native("Money Man", options, Box::new(|cc| {
-        Ok(gui::start(cc))
-    }));
-
+    if let Err(e) = eframe::run_native("Money Man", options, Box::new(|cc| Ok(gui::start(cc)))) {
+        // The GUI never started, so the status bar is unavailable; stderr via
+        // the already-initialized env_logger is the only channel.
+        log::error!("Money Man failed to start: {e}");
+        std::process::exit(1);
+    }
 }
