@@ -336,8 +336,10 @@ impl Account {
     /// after a fully successful save.
     pub fn save_as(&mut self, acc_path: &path::Path) -> Result<(), Box<dyn error::Error>> {
         // 1) Serialize BEFORE touching the destination or any in-memory state.
-        //    (`path` is runtime-only and never serialized.)
-        let bytes = serde_json::to_vec(self)?;
+        //    (`path` is runtime-only and never serialized.) Pretty-printed with
+        //    2-space indent (Phase 8b) so saved files stay human-readable; the
+        //    sorted `transactions` wire order is unaffected.
+        let bytes = serde_json::to_string_pretty(self)?.into_bytes();
 
         // 2-5) Atomic write (see atomic_write_bytes for platform semantics).
         atomic_write_bytes(acc_path, &bytes)?;

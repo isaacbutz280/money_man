@@ -1545,9 +1545,11 @@ pub fn migrate_legacy_file_with_options(
         archive_balance_total_minor,
     };
 
-    // -- Steps 9-10: serialize, then atomically write ----------------------
-    let bytes =
-        serde_json::to_vec(&account).map_err(|e| MigrationError::SerializeFailed { source: e })?;
+    // -- Steps 9-10: serialize (pretty, 2-space indent — Phase 8b), then
+    //    atomically write ----------------------------------------------------
+    let bytes = serde_json::to_string_pretty(&account)
+        .map_err(|e| MigrationError::SerializeFailed { source: e })?
+        .into_bytes();
     crate::atomic_write_bytes(destination, &bytes).map_err(|e| MigrationError::WriteFailed {
         path: destination.to_path_buf(),
         source: e,

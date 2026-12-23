@@ -2033,7 +2033,7 @@ fn save_writes_to_current_path() {
     assert_eq!(on_disk.get_path(), dst.as_path());
     // v2 wire: integer money, no floats.
     let raw = fs::read_to_string(&dst).unwrap();
-    assert!(raw.contains("\"budget_minor\":100000"));
+    assert!(raw.contains("\"budget_minor\": 100000"));
     assert!(!raw.contains("\"amount\":"));
     let _ = fs::remove_file(&dst);
 }
@@ -2108,7 +2108,7 @@ fn save_as_replaces_destination_atomically() {
     fs::write(&dest, "OLD CONTENT").unwrap();
     acc.save_as(&dest).unwrap();
     let raw = fs::read_to_string(&dest).unwrap();
-    assert!(raw.contains("\"schema_version\":2"));
+    assert!(raw.contains("\"schema_version\": 2"));
     assert!(!raw.contains("OLD CONTENT"));
     let _ = fs::remove_file(&dest);
 }
@@ -2134,7 +2134,7 @@ fn failed_save_preserves_original_and_cleans_temp() {
 
     // Original (current) file untouched.
     let raw = fs::read_to_string(&dst).unwrap();
-    assert!(raw.contains("\"schema_version\":2"));
+    assert!(raw.contains("\"schema_version\": 2"));
     // No partial destination inside the directory.
     assert!(fs::read_dir(&dir_dest).unwrap().next().is_none());
     // No temp file left behind for the (directory) destination name.
