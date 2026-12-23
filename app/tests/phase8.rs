@@ -1,13 +1,14 @@
 //! Phase 8 tests. Step 1: the budget-share assignment (`AssignSpec::ByBudget`),
 //! the pure `preview_budget_shares` / `budget_percent_tenths` helpers, and
 //! the all-or-nothing guarantees around the new errors (byte-identical JSON
-//! on every refused operation).
+//! on every refused operation), and step 3: the wire-format transaction order
+//! (sorted ascending by date, ties by id) with unchanged in-memory behaviour.
 
 use app::assign::{self, AssignError, AssignSpec};
 use app::money::Money;
 use app::transaction::Transaction;
 use app::{Account, AccountError};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use std::path::{Path, PathBuf};
 
 // ---- helpers (adapted from app/tests/phase6a.rs / phase6c.rs) ------------
@@ -544,5 +545,286 @@ fn budget_share_error_display_strings() {
     assert_eq!(
         AssignError::InvalidBudget("gas".to_string()).to_string(),
         "envelope \"gas\" has a negative budget"
+    );
+}
+
+// ---- phase 8 step 3: sorted transaction serialization ----------------------
+
+/// Test-only ordered visitor: deserializes a JSON object's keys in wire
+/// order. (serde_json's default `Map` is a `BTreeMap`, which would hide the
+/// entry order this step needs to verify; the visitor records keys while
+/// skipping values.)
+struct KeyOrder(Vec<String>);
+
+impl<'de> serde::Deserialize<'de> for KeyOrder {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = KeyOrder;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut keys = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    keys.push(key);
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(KeyOrder(keys))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Probe struct: only `transactions` matters; serde ignores the rest.
+#[derive(serde::Deserialize)]
+struct TxOrderProbe {
+    transactions: KeyOrder,
+}
+
+/// Reads the `transactions` object's keys from an account JSON in wire order.
+fn wire_tx_order(json: &str) -> Vec<String> {
+    let probe: TxOrderProbe = serde_json::from_str(json).expect("probe transaction order");
+    probe.transactions.0
+}
+
+/// Fingerprint id for a hand-written transaction (same rule as import).
+fn tx_key(date: &str, desc: &str, amount_minor: i64) -> String {
+    let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("valid date");
+    app::fingerprint::transaction_id(d, desc, Money::from_minor_units(amount_minor))
+}
+
+/// Builds a clean account with one envelope and bank transactions imported
+/// in the given (MM/DD/YYYY date, description, amount) order, each assigned
+/// evenly to the envelope. Returns the account and the ids in import order.
+fn mixed_date_account(dir: &Path, entries: &[(&str, &str, i64)]) -> (Account, Vec<String>) {
+    let mut acc = open_empty_account(dir);
+    acc.get_portfolio_mut()
+        .add_vope("groceries", Money::from_minor_units(100000))
+        .expect("add envelope");
+    let envelope_id = acc
+        .get_portfolio()
+        .view_vopes()
+        .keys()
+        .next()
+        .cloned()
+        .expect("envelope id");
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|(d, desc, amt)| format!("{d},{desc},{}", csv_amount(*amt)))
+        .collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    let ids = import_lines(&mut acc, dir, "mixed.csv", &refs);
+    assert_eq!(ids.len(), entries.len(), "import must yield one id per row");
+    for id in &ids {
+        acc.assign_transaction_v2(
+            id,
+            AssignSpec::Even(vec![envelope_id.clone()]),
+            None,
+            None,
+            fixed_now(),
+        )
+        .expect("assign");
+    }
+    (acc, ids)
+}
+
+/// Expected wire order for a set of ids: ascending by date, ties by id.
+fn expected_wire_order(acc: &Account, ids: &[String]) -> Vec<String> {
+    let mut pairs: Vec<(NaiveDate, String)> = ids
+        .iter()
+        .map(|id| (acc.get_transaction(id).expect("tx").date(), id.clone()))
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.into_iter().map(|(_, id)| id).collect()
+}
+
+#[test]
+fn transactions_serialize_sorted_by_date_then_id() {
+    let dir = temp_dir("sorted_wire");
+    // Mixed dates, imported out of date order; two share 02/01 (id tiebreak).
+    let (acc, ids) = mixed_date_account(
+        &dir,
+        &[
+            ("03/01/2024", "March buy", -3000),
+            ("01/15/2024", "January buy", -1000),
+            ("02/01/2024", "February buy", -2000),
+            ("02/01/2024", "Another Feb", -2000),
+        ],
+    );
+    assert_clean(&acc);
+    let wire = wire_tx_order(&serialize(&acc));
+    assert_eq!(wire, expected_wire_order(&acc, &ids));
+    // Non-decreasing dates, and the same-date pair ordered by id.
+    let dates: Vec<NaiveDate> = wire
+        .iter()
+        .map(|id| acc.get_transaction(id).expect("tx").date())
+        .collect();
+    let mut sorted_dates = dates.clone();
+    sorted_dates.sort();
+    assert_eq!(dates, sorted_dates, "wire dates must be non-decreasing");
+    let feb: Vec<&String> = wire
+        .iter()
+        .filter(|id| {
+            acc.get_transaction(id).expect("tx").date()
+                == NaiveDate::parse_from_str("2024-02-01", "%Y-%m-%d").expect("date")
+        })
+        .collect();
+    let mut feb_sorted = feb.clone();
+    feb_sorted.sort();
+    assert_eq!(feb, feb_sorted, "same-date entries ordered by id");
+}
+
+#[test]
+fn save_open_save_is_byte_identical() {
+    let dir = temp_dir("byte_identical");
+    let (mut acc, _ids) = mixed_date_account(
+        &dir,
+        &[
+            ("03/01/2024", "March buy", -3000),
+            ("01/15/2024", "January buy", -1000),
+            ("02/01/2024", "February buy", -2000),
+        ],
+    );
+    let path = dir.join("acc_v2.json");
+    acc.save_as(&path).expect("save");
+    let bytes1 = std::fs::read(&path).expect("read");
+    let mut reopened = Account::open(path.clone()).expect("open");
+    reopened.save_as(&path).expect("re-save");
+    let bytes2 = std::fs::read(&path).expect("read again");
+    assert_eq!(bytes1, bytes2, "save->open->save must be byte-identical");
+}
+
+#[test]
+fn old_order_file_opens_and_rewrites_sorted() {
+    let dir = temp_dir("old_order");
+    // Hand-written file with the transactions object in a non-date order
+    // (the pre-Phase-8 layout), plus everything validation requires.
+    let entries: [(&str, &str, i64); 4] = [
+        ("2024-03-01", "March buy", -3000),
+        ("2024-01-15", "January buy", -1000),
+        ("2024-02-01", "February buy", -2000),
+        ("2024-02-01", "Another Feb", -2000),
+    ];
+    let ids: Vec<String> = entries
+        .iter()
+        .map(|(d, desc, a)| tx_key(d, desc, *a))
+        .collect();
+    let expected = expected_wire_order_from_pairs(&entries, &ids);
+    // Source order: March, January, February, Another Feb (deliberately not
+    // date order).
+    let source_order = [0usize, 1, 2, 3];
+    let tx_json: Vec<String> = source_order
+        .iter()
+        .map(|&i| {
+            let (d, desc, a) = entries[i];
+            format!(
+                "\"{}\": {{\"type\": \"bank\", \"date\": \"{}\", \"description\": \"{}\", \"amount_minor\": {}, \"note\": null, \"allocations\": {{\"groceries\": {{\"amount_minor\": {}, \"assigned_by\": null, \"assigned_at\": null}}}}}}",
+                ids[i], d, desc, a, a
+            )
+        })
+        .collect();
+    let id_list: Vec<String> = expected.iter().map(|i| format!("\"{i}\"")).collect();
+    let env_json = format!(
+        "\"groceries\": {{\"name\": \"Groceries\", \"budget_minor\": 100000, \"actual_amount_minor\": -8000, \"transaction_ids\": [{}]}}",
+        id_list.join(", ")
+    );
+    let path = dir.join("old_order.json");
+    std::fs::write(
+        &path,
+        v2_account_json(
+            &format!("{{{}}}", env_json),
+            &format!("{{{}}}", tx_json.join(", ")),
+            "[]",
+            "[]",
+        ),
+    )
+    .expect("write old-order file");
+
+    // The old-order file still opens (deserialization unchanged) ...
+    let mut reopened = Account::open(path.clone()).expect("open old-order file");
+    // ... and saving rewrites it in sorted order.
+    reopened.save().expect("save");
+    let new_json = String::from_utf8(std::fs::read(&path).expect("read")).expect("utf8");
+    let wire = wire_tx_order(&new_json);
+    assert_eq!(wire, expected, "rewritten file must be date-sorted");
+    // Same entry set, layout identical apart from order.
+    let mut wire_sorted = wire.clone();
+    wire_sorted.sort();
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort();
+    assert_eq!(wire_sorted, expected_sorted, "entry sets must match");
+    assert_clean(&reopened);
+}
+
+/// Expected wire order computed from the raw entries (for hand-written files
+/// that are not loaded into an [`Account`] first).
+fn expected_wire_order_from_pairs(entries: &[(&str, &str, i64)], ids: &[String]) -> Vec<String> {
+    let mut pairs: Vec<(NaiveDate, String)> = entries
+        .iter()
+        .zip(ids)
+        .map(|((d, _, _), id)| {
+            (
+                NaiveDate::parse_from_str(d, "%Y-%m-%d").expect("date"),
+                id.clone(),
+            )
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.into_iter().map(|(_, id)| id).collect()
+}
+
+#[test]
+fn serialization_layout_identical_apart_from_entry_order() {
+    // Same data, different import (insertion) order -> identical bytes: the
+    // in-memory BTreeMap canonicalizes and the wire order is date-sorted, so
+    // insertion order never leaks into the layout.
+    let dir_a = temp_dir("layout_a");
+    let (acc_a, _) = mixed_date_account(
+        &dir_a,
+        &[
+            ("03/01/2024", "March buy", -3000),
+            ("01/15/2024", "January buy", -1000),
+            ("02/01/2024", "February buy", -2000),
+        ],
+    );
+    let dir_b = temp_dir("layout_b");
+    let (acc_b, _) = mixed_date_account(
+        &dir_b,
+        &[
+            ("02/01/2024", "February buy", -2000),
+            ("03/01/2024", "March buy", -3000),
+            ("01/15/2024", "January buy", -1000),
+        ],
+    );
+    assert_eq!(
+        serialize(&acc_a),
+        serialize(&acc_b),
+        "insertion order must not affect the serialized layout"
+    );
+    // And both files are date-sorted on the wire.
+    let wire = wire_tx_order(&serialize(&acc_a));
+    assert_eq!(
+        wire,
+        expected_wire_order(
+            &acc_a,
+            &acc_a
+                .get_portfolio()
+                .view_transactions()
+                .keys()
+                .cloned()
+                .collect::<Vec<String>>()
+        )
     );
 }

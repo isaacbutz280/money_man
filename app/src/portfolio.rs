@@ -44,7 +44,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeMap, Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     error,
@@ -63,6 +63,13 @@ pub struct Portfolio {
     /// Canonical transaction records, keyed by fingerprint id
     /// ([`crate::fingerprint::transaction_id`]). Every transaction assigned
     /// anywhere in the account lives here exactly once.
+    ///
+    /// In memory this is a `BTreeMap` (stable, id-ordered); on the wire the
+    /// entries are emitted sorted ascending by `date`, ties broken by id
+    /// ([`serialize_transactions_sorted`], Phase 8), so saved files read
+    /// chronologically and re-saving is canonical regardless of insertion
+    /// order. Deserialization is unchanged.
+    #[serde(serialize_with = "serialize_transactions_sorted")]
     transactions: BTreeMap<String, transaction::Transaction>,
     /// Ids of imported transactions awaiting assignment (Phase 3 feature;
     /// always empty in migrated files).
@@ -71,6 +78,28 @@ pub struct Portfolio {
     /// Undo stack (Phase 3 feature; always empty in migrated files).
     #[serde(default)]
     undo_stack: Vec<UndoEntry>,
+}
+
+/// Serializes the transactions map sorted ascending by `date`, ties broken
+/// by id (Phase 8). The in-memory `BTreeMap` and the deserialization path
+/// are untouched; only the wire order changes, and the JSON object schema is
+/// identical apart from entry order.
+fn serialize_transactions_sorted<S>(
+    transactions: &BTreeMap<String, transaction::Transaction>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut sorted: Vec<(&String, &transaction::Transaction)> = transactions.iter().collect();
+    sorted.sort_by(|(id_a, tx_a), (id_b, tx_b)| {
+        tx_a.date().cmp(&tx_b.date()).then_with(|| id_a.cmp(id_b))
+    });
+    let mut map = serializer.serialize_map(Some(sorted.len()))?;
+    for (id, tx) in sorted {
+        map.serialize_entry(id, tx)?;
+    }
+    map.end()
 }
 
 /// Extracts the current note of a canonical transaction (used by Phase 4
