@@ -113,6 +113,16 @@ impl Content for Welcome {
             ui.vertical_centered(|ui| {
                 ui.label("Hello");
 
+                // 0) Hint when the default account file does not exist yet
+                //    (Phase 8): point at the two ways to get one.
+                let default_missing = match app::Account::default_path() {
+                    Some(p) => !p.is_file(),
+                    None => false,
+                };
+                if default_missing {
+                    ui.label("No file yet. Use Open from… or Migrate legacy file…");
+                }
+
                 // 1) Open the last account, when one is remembered and still
                 //    present on disk.
                 if let Some(path) = session.prefs.last_path.clone() {

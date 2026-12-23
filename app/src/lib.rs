@@ -1,7 +1,6 @@
 // Library Imports
 use assign::{AssignError, AssignOutcome, AssignPlan, AssignSpec};
 use chrono::{DateTime, Utc};
-use directories::ProjectDirs;
 use import::ImportReport;
 use log;
 use money::Money;
@@ -206,19 +205,27 @@ impl Account {
     /**
      * The new function is the "constructor" for an Account.
      */
-    /// The design-intended default account location:
-    /// `<data_dir>/acc.json` (ProjectDirs for "ButzIndustries/MoneyMan",
-    /// e.g. `%APPDATA%\ButzIndustries\MoneyMan\data` on Windows). Returns
-    /// `None` when the platform data directory cannot be resolved.
+    /// The design-intended default account location (Phase 8):
+    /// `<home>/OneDrive/Documents/Finances/acc_v2.json`, so the account
+    /// lives in the user's synced OneDrive folder. The home directory comes
+    /// from `$HOME` (or `%USERPROFILE%` on Windows); returns `None` when
+    /// neither is set.
     pub fn default_path() -> Option<path::PathBuf> {
-        ProjectDirs::from("io", "ButzIndustries", "MoneyMan")
-            .map(|dirs| path::Path::new(dirs.data_dir()).join("acc.json"))
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(path::PathBuf::from)?;
+        Some(
+            home.join("OneDrive")
+                .join("Documents")
+                .join("Finances")
+                .join("acc_v2.json"),
+        )
     }
 
     pub fn new() -> Result<Account, Box<dyn error::Error>> {
-        // Default account location is
-        // %USERPROFILE%\AppData\Roaming\ButzIndustries\MoneyMan\data\acc.json
-        let path = Self::default_path().ok_or("could not determine the project data directory")?;
+        // Default account location is <home>/OneDrive/Documents/Finances/
+        // acc_v2.json (Phase 8).
+        let path = Self::default_path().ok_or("could not determine the home directory")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
