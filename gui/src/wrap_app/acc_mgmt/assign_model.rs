@@ -1,12 +1,14 @@
-//! Pure assignment model for the Assign screen (Phase 6a step 3).
+//! Pure assignment model for the Assign screen (Phase 6a step 3, budget
+//! share rework in Phase 8).
 //!
 //! This module holds the UI state of the assign grid — which envelopes are
-//! selected, the current split mode, per-envelope weights and exact amounts,
-//! the note and the attributed user — and delegates every piece of money math
-//! to [`app::assign::preview_shares`]. Nothing here touches account state or
-//! egui, so the whole model is unit-testable in isolation.
+//! selected, the current split mode, the entered exact amounts, the note and
+//! the attributed user — and delegates every piece of money math to
+//! [`app::assign::preview_shares`] / [`app::assign::preview_budget_shares`].
+//! Nothing here touches account state or egui, so the whole model is
+//! unit-testable in isolation.
 
-use app::assign::{preview_shares, AssignSpec};
+use app::assign::{budget_percent_tenths, preview_budget_shares, preview_shares, AssignSpec};
 use app::money::Money;
 
 /// How the amount of the pending transaction is split.
@@ -15,8 +17,9 @@ pub enum AssignMode {
     /// Split evenly among the selected envelopes.
     #[default]
     Even,
-    /// Split by per-envelope integer weights (relative shares).
-    Weighted,
+    /// Split by each envelope's budget share (Phase 8; label "Split by
+    /// budget share").
+    BudgetShare,
     /// Enter exact amounts that must sum exactly to the transaction amount.
     Amounts,
 }
@@ -30,19 +33,20 @@ pub struct EnvelopeInput {
     pub name: String,
     /// Selected for assignment (rendered dark green).
     pub selected: bool,
-    /// Weight used in [`AssignMode::Weighted`]; defaults to 1.
-    pub weight: u64,
+    /// Monthly budget (minor units), kept in sync from the account; drives
+    /// [`AssignMode::BudgetShare`].
+    pub budget: Money,
     /// Exact amount used in [`AssignMode::Amounts`] (signed, minor units).
     pub amount: Money,
 }
 
 impl EnvelopeInput {
-    fn new(id: String, name: String) -> Self {
+    fn new(id: String, name: String, budget: Money) -> Self {
         EnvelopeInput {
             id,
             name,
             selected: false,
-            weight: 1,
+            budget,
             amount: Money::ZERO,
         }
     }
@@ -62,22 +66,22 @@ pub struct AssignModel {
 }
 
 impl AssignModel {
-    /// Rebuild the grid from the account's envelope list (`(id, name)` pairs
-    /// in account order). Rows whose envelope still exists keep their
-    /// selection/weight/amount (with the fresh display name); rows whose
-    /// envelope disappeared are dropped.
-    pub fn sync_envelopes(&mut self, current: &[(String, String)]) {
+    /// Rebuild the grid from the account's envelope list (`(id, name,
+    /// budget)` triples in account order). Rows whose envelope still exists
+    /// keep their selection/amount (with the fresh display name and budget);
+    /// rows whose envelope disappeared are dropped.
+    pub fn sync_envelopes(&mut self, current: &[(String, String, Money)]) {
         let mut next = Vec::with_capacity(current.len());
-        for (id, name) in current {
+        for (id, name, budget) in current {
             let row = match self.envelopes.iter().find(|e| &e.id == id) {
                 Some(old) => EnvelopeInput {
                     id: id.clone(),
                     name: name.clone(),
                     selected: old.selected,
-                    weight: old.weight,
+                    budget: *budget,
                     amount: old.amount,
                 },
-                None => EnvelopeInput::new(id.clone(), name.clone()),
+                None => EnvelopeInput::new(id.clone(), name.clone(), *budget),
             };
             next.push(row);
         }
@@ -122,12 +126,11 @@ impl AssignModel {
         let selected: Vec<&EnvelopeInput> = self.envelopes.iter().filter(|e| e.selected).collect();
         match self.mode {
             AssignMode::Even => AssignSpec::Even(selected.iter().map(|e| e.id.clone()).collect()),
-            AssignMode::Weighted => AssignSpec::Weighted(
-                selected
-                    .iter()
-                    .map(|e| (e.id.clone(), e.weight))
-                    .collect::<Vec<_>>(),
-            ),
+            AssignMode::BudgetShare => {
+                let mut ids: Vec<String> = selected.iter().map(|e| e.id.clone()).collect();
+                ids.sort();
+                AssignSpec::ByBudget(ids)
+            }
             AssignMode::Amounts => AssignSpec::Amounts(
                 selected
                     .iter()
@@ -138,9 +141,33 @@ impl AssignModel {
     }
 
     /// Preview the shares the current state would produce for `amount`.
-    /// Errors become readable messages for the status bar / preview area.
+    /// BudgetShare mode uses [`preview_budget_shares`] with the budgets
+    /// [`Self::sync_envelopes`] collected; errors become readable messages
+    /// for the status bar / preview area.
     pub fn preview(&self, amount: Money) -> Result<Vec<(String, Money)>, String> {
-        preview_shares(&self.build_spec(), amount).map_err(|e| e.to_string())
+        match self.mode {
+            AssignMode::BudgetShare => {
+                let selected: Vec<(String, Money)> = self
+                    .envelopes
+                    .iter()
+                    .filter(|e| e.selected)
+                    .map(|e| (e.id.clone(), e.budget))
+                    .collect();
+                preview_budget_shares(&selected, amount).map_err(|e| e.to_string())
+            }
+            AssignMode::Even | AssignMode::Amounts => {
+                preview_shares(&self.build_spec(), amount).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Selected envelope `(id, name, budget)` triples, in grid order.
+    pub fn selected_rows(&self) -> Vec<(String, String, Money)> {
+        self.envelopes
+            .iter()
+            .filter(|e| e.selected)
+            .map(|e| (e.id.clone(), e.name.clone(), e.budget))
+            .collect()
     }
 
     /// Sum of the exact amounts entered for the selected envelopes (Amounts
@@ -160,6 +187,47 @@ impl AssignModel {
     }
 }
 
+/// Pure percent text for a budget-share preview (Phase 8): tenths of a
+/// percent rendered with one decimal (500 -> "50.0%").
+pub fn percent_text(tenths: u32) -> String {
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// Pure budget-share preview line (Phase 8): one segment per envelope —
+/// `"Name 50.0% $50.00"`, with `" (no budget)"` appended for a zero budget —
+/// joined by `" | "`. `shares` are the `(id, amount)` pairs from
+/// [`preview_budget_shares`] (id order); `rows` are the selected envelope
+/// `(id, name, budget)` triples.
+pub fn budget_share_preview_line(
+    shares: &[(String, Money)],
+    rows: &[(String, String, Money)],
+) -> String {
+    let mut total = Money::ZERO;
+    for (_, _, budget) in rows {
+        if let Some(sum) = total.checked_add(budget) {
+            total = sum;
+        }
+    }
+    let segments: Vec<String> = shares
+        .iter()
+        .map(|(id, share)| {
+            let (_, name, budget) = rows
+                .iter()
+                .find(|(rid, _, _)| rid == id)
+                .map_or((id.as_str(), id.as_str(), &Money::ZERO), |(_, n, b)| {
+                    (id.as_str(), n.as_str(), b)
+                });
+            let tenths = budget_percent_tenths(*budget, total).unwrap_or(0);
+            if budget.is_zero() {
+                format!("{name} {} {share} (no budget)", percent_text(tenths))
+            } else {
+                format!("{name} {} {share}", percent_text(tenths))
+            }
+        })
+        .collect();
+    segments.join(" | ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,8 +235,12 @@ mod tests {
     fn two_envelopes() -> AssignModel {
         let mut model = AssignModel::default();
         model.sync_envelopes(&[
-            ("groceries".to_string(), "Groceries".to_string()),
-            ("gas".to_string(), "Gas".to_string()),
+            (
+                "groceries".to_string(),
+                "Groceries".to_string(),
+                Money::ZERO,
+            ),
+            ("gas".to_string(), "Gas".to_string(), Money::ZERO),
         ]);
         model
     }
@@ -183,7 +255,7 @@ mod tests {
         let model = two_envelopes();
         let ids: Vec<&str> = model.envelopes.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["groceries", "gas"]);
-        assert_eq!(model.envelopes[0].weight, 1, "weight defaults to 1");
+        assert_eq!(model.envelopes[0].budget, Money::ZERO);
         assert_eq!(model.envelopes[0].amount, Money::ZERO);
         assert!(!model.envelopes[0].selected);
     }
@@ -192,18 +264,33 @@ mod tests {
     fn sync_keeps_state_of_surviving_envelopes_and_refreshes_names() {
         let mut model = two_envelopes();
         model.toggle("gas");
-        model.envelopes[1].weight = 3;
         model.envelopes[1].amount = Money::from_minor_units(-250);
-        // Rename "Gas" and add a third envelope.
+        // Rename "Gas", change its budget, and add a third envelope.
         model.sync_envelopes(&[
-            ("groceries".to_string(), "Groceries".to_string()),
-            ("gas".to_string(), "Fuel".to_string()),
-            ("fun".to_string(), "Fun".to_string()),
+            (
+                "groceries".to_string(),
+                "Groceries".to_string(),
+                Money::ZERO,
+            ),
+            (
+                "gas".to_string(),
+                "Fuel".to_string(),
+                Money::from_minor_units(30000),
+            ),
+            (
+                "fun".to_string(),
+                "Fun".to_string(),
+                Money::from_minor_units(5000),
+            ),
         ]);
         assert_eq!(model.envelopes.len(), 3);
         assert!(!model.envelopes[0].selected);
         assert!(model.envelopes[1].selected, "selection survives sync");
-        assert_eq!(model.envelopes[1].weight, 3, "weight survives sync");
+        assert_eq!(
+            model.envelopes[1].budget,
+            Money::from_minor_units(30000),
+            "budget is refreshed from the account"
+        );
         assert_eq!(model.envelopes[1].amount, Money::from_minor_units(-250));
         assert_eq!(model.envelopes[1].name, "Fuel", "name is refreshed");
         assert!(!model.envelopes[2].selected, "new row starts unselected");
@@ -214,7 +301,11 @@ mod tests {
         let mut model = two_envelopes();
         model.toggle("groceries"); // survives the sync
         model.toggle("gas"); // disappears with its envelope
-        model.sync_envelopes(&[("groceries".to_string(), "Groceries".to_string())]);
+        model.sync_envelopes(&[(
+            "groceries".to_string(),
+            "Groceries".to_string(),
+            Money::ZERO,
+        )]);
         assert_eq!(model.selected_ids(), vec!["groceries".to_string()]);
         assert_eq!(model.envelopes.len(), 1);
     }
@@ -231,16 +322,16 @@ mod tests {
     }
 
     #[test]
-    fn clear_selection_keeps_weights_and_amounts() {
+    fn clear_selection_keeps_budgets_and_amounts() {
         let mut model = two_envelopes();
-        model.mode = AssignMode::Weighted;
+        model.mode = AssignMode::BudgetShare;
         model.toggle("groceries");
-        model.envelopes[0].weight = 5;
+        model.envelopes[0].budget = Money::from_minor_units(50000);
         model.toggle("gas");
         model.envelopes[1].amount = Money::from_minor_units(-100);
         model.clear_selection();
         assert!(model.selected_ids().is_empty());
-        assert_eq!(model.envelopes[0].weight, 5);
+        assert_eq!(model.envelopes[0].budget, Money::from_minor_units(50000));
         assert_eq!(model.envelopes[1].amount, Money::from_minor_units(-100));
     }
 
@@ -271,16 +362,100 @@ mod tests {
     }
 
     #[test]
-    fn build_spec_weighted_uses_selected_weights() {
+    fn build_spec_budget_share_uses_selected_ids_in_id_order() {
         let mut model = two_envelopes();
-        model.mode = AssignMode::Weighted;
-        model.toggle("groceries");
-        model.envelopes[0].weight = 3;
+        model.mode = AssignMode::BudgetShare;
         model.toggle("gas");
-        model.envelopes[1].weight = 1;
+        model.toggle("groceries");
+        // Id order wins over grid/toggle order.
         assert_eq!(
             model.build_spec(),
-            AssignSpec::Weighted(vec![("groceries".to_string(), 3), ("gas".to_string(), 1)])
+            AssignSpec::ByBudget(vec!["gas".to_string(), "groceries".to_string()])
+        );
+    }
+
+    #[test]
+    fn preview_budget_share_matches_account_math() {
+        let mut model = AssignModel::default();
+        model.sync_envelopes(&[
+            (
+                "mortgate".to_string(),
+                "Mortgate".to_string(),
+                Money::from_minor_units(50000),
+            ),
+            (
+                "gas".to_string(),
+                "Gas".to_string(),
+                Money::from_minor_units(30000),
+            ),
+            (
+                "ring".to_string(),
+                "Ring".to_string(),
+                Money::from_minor_units(20000),
+            ),
+        ]);
+        model.mode = AssignMode::BudgetShare;
+        model.toggle("mortgate");
+        model.toggle("gas");
+        model.toggle("ring");
+        let shares = model
+            .preview(Money::from_minor_units(10000))
+            .expect("valid");
+        // Id order: gas 30%, mortgate 50%, ring 20%.
+        assert_eq!(
+            shares,
+            vec![
+                ("gas".to_string(), Money::from_minor_units(3000)),
+                ("mortgate".to_string(), Money::from_minor_units(5000)),
+                ("ring".to_string(), Money::from_minor_units(2000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn budget_share_preview_line_format() {
+        let shares = vec![
+            ("gas".to_string(), Money::from_minor_units(3000)),
+            ("mortgate".to_string(), Money::from_minor_units(5000)),
+            ("ring".to_string(), Money::from_minor_units(2000)),
+        ];
+        let rows = vec![
+            (
+                "gas".to_string(),
+                "Gas".to_string(),
+                Money::from_minor_units(30000),
+            ),
+            (
+                "mortgate".to_string(),
+                "Mortgate".to_string(),
+                Money::from_minor_units(50000),
+            ),
+            (
+                "ring".to_string(),
+                "Ring".to_string(),
+                Money::from_minor_units(20000),
+            ),
+        ];
+        assert_eq!(
+            budget_share_preview_line(&shares, &rows),
+            "Gas 30.0% $30.00 | Mortgate 50.0% $50.00 | Ring 20.0% $20.00"
+        );
+        // A zero-budget envelope shows "0.0% $0.00 (no budget)".
+        let shares2 = vec![
+            ("broke".to_string(), Money::ZERO),
+            ("rich".to_string(), Money::from_minor_units(1)),
+        ];
+        let rows2 = vec![
+            ("broke".to_string(), "Broke".to_string(), Money::ZERO),
+            (
+                "rich".to_string(),
+                "Rich".to_string(),
+                Money::from_minor_units(50000),
+            ),
+        ];
+        assert_eq!(
+            budget_share_preview_line(&shares2, &rows2),
+            "Broke 0.0% $0.00 (no budget) | Rich 100.0% $0.01"
         );
     }
 
@@ -334,15 +509,17 @@ mod tests {
     }
 
     #[test]
-    fn preview_weighted_zero_weights_is_a_readable_error() {
+    fn preview_budget_share_zero_budgets_is_a_readable_error() {
         let mut model = two_envelopes();
-        model.mode = AssignMode::Weighted;
+        model.mode = AssignMode::BudgetShare;
         model.toggle("groceries");
-        model.envelopes[0].weight = 0;
         let err = model
             .preview(Money::from_minor_units(1000))
-            .expect_err("zero weight");
-        assert!(!err.is_empty());
+            .expect_err("no budgets");
+        assert!(
+            err.contains("None of the selected envelopes has a budget"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -352,6 +529,15 @@ mod tests {
             .preview(Money::from_minor_units(1000))
             .expect_err("empty");
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn percent_text_formats_tenths() {
+        assert_eq!(percent_text(0), "0.0%");
+        assert_eq!(percent_text(5), "0.5%");
+        assert_eq!(percent_text(500), "50.0%");
+        assert_eq!(percent_text(1000), "100.0%");
+        assert_eq!(percent_text(333), "33.3%");
     }
 
     #[test]

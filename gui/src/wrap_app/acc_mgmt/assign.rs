@@ -1,11 +1,12 @@
-//! Assignment screen (Phase 6a step 4, extended in Phase 6b).
+//! Assignment screen (Phase 6a step 4, extended in Phase 6b, budget-share
+//! rework in Phase 8).
 //!
 //! Imports one or more raw bank CSV exports into the account's pending queue,
 //! then walks the queue one transaction at a time: select envelopes (even /
-//! weighted / exact amounts), optionally attach a note and a user, and commit
-//! through [`app::Account::assign_transaction_v2`]. All business logic and
-//! money math live in `app`; this file is rendering and input handling around
-//! the pure [`AssignModel`] and [`import_report`].
+//! budget share / exact amounts), optionally attach a note and a user, and
+//! commit through [`app::Account::assign_transaction_v2`]. All business logic
+//! and money math live in `app`; this file is rendering and input handling
+//! around the pure [`AssignModel`] and [`import_report`].
 
 use std::collections::HashMap;
 
@@ -17,7 +18,7 @@ use app::assign::AssignSpec;
 use app::envelope::slugify_name;
 use app::money::Money;
 
-use super::assign_model::{AssignMode, AssignModel};
+use super::assign_model::{budget_share_preview_line, AssignMode, AssignModel};
 use super::import_report;
 use crate::wrap_app::Session;
 
@@ -25,7 +26,7 @@ use crate::wrap_app::Session;
 const ADD_USER: usize = usize::MAX;
 
 pub struct Assign {
-    /// Pure UI state: selection, mode, weights, amounts, note, user.
+    /// Pure UI state: selection, mode, budgets, amounts, note, user.
     model: AssignModel,
     /// Index into the account's user list (sorted by id); `ADD_USER` when the
     /// "Add user…" entry is chosen.
@@ -241,7 +242,11 @@ impl Assign {
             // ---- mode radios ----
             ui.horizontal(|ui| {
                 ui.radio_value(&mut self.model.mode, AssignMode::Even, "Even");
-                ui.radio_value(&mut self.model.mode, AssignMode::Weighted, "Weighted");
+                ui.radio_value(
+                    &mut self.model.mode,
+                    AssignMode::BudgetShare,
+                    "Split by budget share",
+                );
                 ui.radio_value(&mut self.model.mode, AssignMode::Amounts, "Amounts");
             });
 
@@ -251,10 +256,6 @@ impl Assign {
             let mut toggled: Option<String> = None;
             ui.horizontal_wrapped(|ui| {
                 for row in self.model.envelopes.iter_mut() {
-                    let mut label = row.name.clone();
-                    if row.selected && self.model.mode == AssignMode::Weighted {
-                        label.push_str(&format!(" (w:{})", row.weight));
-                    }
                     let fill = if row.selected {
                         egui::Color32::DARK_GREEN
                     } else {
@@ -262,7 +263,7 @@ impl Assign {
                     };
                     if ui
                         .add(
-                            egui::Button::new(label)
+                            egui::Button::new(row.name.clone())
                                 .fill(fill)
                                 .min_size(egui::Vec2::new(130.0, 28.0)),
                         )
@@ -273,18 +274,11 @@ impl Assign {
                     // Per-row inputs for the selected row.
                     if row.selected {
                         match self.model.mode {
-                            AssignMode::Weighted => {
-                                ui.add(
-                                    egui::DragValue::new(&mut row.weight)
-                                        .speed(1.0)
-                                        .range(0..=1_000_000),
-                                );
-                            }
                             AssignMode::Amounts => {
                                 let text = self.amount_texts.entry(row.id.clone()).or_default();
                                 ui.text_edit_singleline(text);
                             }
-                            AssignMode::Even => {}
+                            AssignMode::Even | AssignMode::BudgetShare => {}
                         }
                     }
                 }
@@ -301,21 +295,30 @@ impl Assign {
             }
             match self.model.preview(*amount) {
                 Ok(shares) => {
-                    let parts: Vec<String> = shares
-                        .iter()
-                        .map(|(id, share)| {
-                            let name = self
-                                .model
-                                .envelopes
-                                .iter()
-                                .find(|e| &e.id == id)
-                                .map_or(id.as_str(), |e| e.name.as_str());
-                            format!("{name} {share}")
-                        })
-                        .collect();
-                    ui.label(format!("Preview: {}", parts.join("   +   ")));
+                    let line = if self.model.mode == AssignMode::BudgetShare {
+                        // Pure formatting: "Name 50.0% $50.00 | …" with
+                        // "(no budget)" markers for zero-budget envelopes.
+                        budget_share_preview_line(&shares, &self.model.selected_rows())
+                    } else {
+                        let parts: Vec<String> = shares
+                            .iter()
+                            .map(|(id, share)| {
+                                let name = self
+                                    .model
+                                    .envelopes
+                                    .iter()
+                                    .find(|e| &e.id == id)
+                                    .map_or(id.as_str(), |e| e.name.as_str());
+                                format!("{name} {share}")
+                            })
+                            .collect();
+                        parts.join("   +   ")
+                    };
+                    ui.label(format!("Preview: {line}"));
                 }
                 Err(e) => {
+                    // NoBudget and friends stay red; **Assign** is disabled
+                    // because `assign_enabled` re-runs the same preview.
                     ui.colored_label(egui::Color32::LIGHT_RED, &e);
                 }
             }
@@ -435,7 +438,7 @@ impl Assign {
                 if ui
                     .add_enabled(has_selection, egui::Button::new("Clear selection"))
                     .on_hover_text(if has_selection {
-                        "Deselect all envelopes (weights and amounts are kept)"
+                        "Deselect all envelopes (amounts are kept)"
                     } else {
                         "Nothing is selected"
                     })
@@ -580,11 +583,12 @@ impl super::AccDisp for Assign {
         }
 
         // ---- sync the envelope grid with the account ----
-        let current: Vec<(String, String)> = acc
+        // Budgets come along so BudgetShare mode can preview live.
+        let current: Vec<(String, String, Money)> = acc
             .get_portfolio()
             .view_vopes()
             .iter()
-            .map(|(id, env)| (id.clone(), env.name.clone()))
+            .map(|(id, env)| (id.clone(), env.name.clone(), env.budget))
             .collect();
         self.model.sync_envelopes(&current);
         for row in &self.model.envelopes {
@@ -620,8 +624,8 @@ mod tests {
     fn assign_with_two_envelopes() -> Assign {
         let mut assign = Assign::new();
         assign.model.sync_envelopes(&[
-            ("e1".to_string(), "Food".to_string()),
-            ("e2".to_string(), "Fun".to_string()),
+            ("e1".to_string(), "Food".to_string(), Money::ZERO),
+            ("e2".to_string(), "Fun".to_string(), Money::ZERO),
         ]);
         assign
     }
