@@ -690,8 +690,28 @@ mod tests {
     fn remember_user_stores_id_in_prefs() {
         let mut assign = Assign::new();
         let mut session = crate::wrap_app::Session::new();
+        // Phase 8 step 4b: redirect the prefs write into a temp dir so the
+        // test never touches the real home/config directory, even when run
+        // without XDG overrides.
+        let dir = std::env::temp_dir().join(format!(
+            "money_man_assign_prefs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        session.prefs_path = Some(dir.join("prefs.json"));
+
         assign.remember_user(&mut session, Some("alice"));
         assert_eq!(session.prefs.last_user.as_deref(), Some("alice"));
+        // The prefs file really landed in the temp dir.
+        let prefs_file = session.prefs_path.clone().expect("prefs path");
+        assert!(prefs_file.is_file(), "prefs written to temp dir");
+        let _ = std::fs::remove_dir_all(&dir);
+
         // A None (no user selected) leaves the remembered user untouched.
         assign.remember_user(&mut session, None);
         assert_eq!(session.prefs.last_user.as_deref(), Some("alice"));
