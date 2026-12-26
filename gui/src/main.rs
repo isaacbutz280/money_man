@@ -35,7 +35,7 @@ fn main() {
     let options = config();
 
     env_logger::builder()
-        .filter_level(log::LevelFilter::Debug)
+        .filter_level(log::LevelFilter::Info)
         .init();
 
     if let Err(e) = eframe::run_native("Money Man", options, Box::new(|cc| Ok(gui::start(cc)))) {
