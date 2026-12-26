@@ -1,16 +1,16 @@
 [package]
 name = "app"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
-csv = "1.2.1"
-chrono = { version = "0.4.24", features = ["serde"] }
+csv = "1.4.0"
+chrono = { version = "0.4.46", features = ["serde"] }
 regex = "1" 
-lazy_static = "1.4"
-directories = "5.0.1"
-log = "0.4.19"
-sha2 = "0.10"
+lazy_static = "1.5"
+directories = "6.0.0"
+log = "0.4.35"
+sha2 = "0.11"
 indexmap = { version = "2", features = ["serde"] }
