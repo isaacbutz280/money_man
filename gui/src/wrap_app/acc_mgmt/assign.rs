@@ -613,9 +613,12 @@ impl super::AccDisp for Assign {
                 )
             });
 
+        // egui 0.38: the CentralPanel consumes whatever space is left,
+        // so any panel added after it gets none. Bottom panel first,
+        // central panel last (see the `egui::Panel` module docs).
         self.update_top_panel(ui, acc, session, pending_count);
-        self.update_center_panel(ui, acc, session, tx_on_deck.as_ref(), &parse_errors);
         self.update_bottom_panel(ui, acc, session, tx_on_deck.as_ref(), &parse_errors);
+        self.update_center_panel(ui, acc, session, tx_on_deck.as_ref(), &parse_errors);
     }
 }
 #[cfg(test)]
