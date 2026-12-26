@@ -61,10 +61,12 @@ impl StatusBar {
     }
 
     /// Draw the bar as its own bottom panel (used by the Welcome screen).
-    pub fn draw(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            self.draw_inline(ui);
-        });
+    pub fn draw(&self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status_bar")
+            .resizable(true)
+            .show(ui, |ui| {
+                self.draw_inline(ui);
+            });
     }
 
     /// Draw just the message text (for screens that embed the bar inside a

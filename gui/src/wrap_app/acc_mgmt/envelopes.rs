@@ -140,7 +140,7 @@ impl Envelopes {
             .unwrap_or_else(|| "(no user)".to_string());
         // `None` = no change, `Some(None)` = "(no user)", `Some(Some(id))` = user.
         let mut picked: Option<Option<String>> = None;
-        let _ = egui::ComboBox::from_id_source(id_source)
+        let _ = egui::ComboBox::from_id_salt(id_source)
             .selected_text(selected_text)
             .width(200.0)
             .show_ui(ui, |ui| {
@@ -167,7 +167,7 @@ impl Envelopes {
         ui.heading("Envelopes");
         ui.separator();
         egui::ScrollArea::vertical()
-            .id_source("envelope_list_scroll")
+            .id_salt("envelope_list_scroll")
             .show(ui, |ui| {
                 let envelopes = acc.get_portfolio().view_vopes();
                 if envelopes.is_empty() {
@@ -393,7 +393,7 @@ impl Envelopes {
         // display index i maps to backend row `len - 1 - i`.
         let total = rows.len();
         egui::ScrollArea::vertical()
-            .id_source("envelope_history_scroll")
+            .id_salt("envelope_history_scroll")
             .show_rows(ui, ROW_HEIGHT, total, |ui, range| {
                 for i in range {
                     let row = &rows[total - 1 - i];
@@ -707,7 +707,7 @@ impl Envelopes {
             .show(ui.ctx(), |ui| {
                 ui.label("From");
                 let mut picked_from: Option<String> = None;
-                let _ = egui::ComboBox::from_id_source("transfer_from")
+                let _ = egui::ComboBox::from_id_salt("transfer_from")
                     .selected_text(if self.transfer.from.is_empty() {
                         "(choose)".to_string()
                     } else {
@@ -725,7 +725,7 @@ impl Envelopes {
 
                 ui.label("To");
                 let mut picked_to: Option<String> = None;
-                let _ = egui::ComboBox::from_id_source("transfer_to")
+                let _ = egui::ComboBox::from_id_salt("transfer_to")
                     .selected_text(if self.transfer.to.is_empty() {
                         "(choose)".to_string()
                     } else {
@@ -890,13 +890,12 @@ impl super::AccDisp for Envelopes {
 
     fn update(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut Session,
     ) {
         self.resolve_selection(acc);
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 // Left: the envelope list (fixed width, scrollable).
                 egui::Frame::group(ui.style()).show(ui, |ui| {

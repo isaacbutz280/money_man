@@ -102,16 +102,6 @@ fn now_utc() -> chrono::DateTime<chrono::Utc> {
         .with_timezone(&chrono::Utc)
 }
 
-fn bank_tx_json(date: &str, desc: &str, amount_minor: i64, allocations: &str) -> String {
-    format!(
-        r#"{{"type":"bank","date":"{date}","description":"{desc}","amount_minor":{amount},"note":null,"allocations":{allocations}}}"#,
-        date = date,
-        desc = desc,
-        amount = amount_minor,
-        allocations = allocations
-    )
-}
-
 /// The single entry on the stack as an `Assignment` (panics otherwise).
 fn last_assignment(
     acc: &Account,

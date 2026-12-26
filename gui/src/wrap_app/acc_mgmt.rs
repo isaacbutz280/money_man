@@ -22,8 +22,7 @@ mod transfer_model;
 trait AccDisp {
     fn update(
         &mut self,
-        ctx: &egui::Context,
-        frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut super::Session,
     );
@@ -40,21 +39,20 @@ pub struct AccMgmt {
 impl Content for AccMgmt {
     fn update(
         &mut self,
-        ctx: &eframe::egui::Context,
-        frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         session: &mut super::Session,
     ) -> Option<Box<dyn Content>> {
         // Bottom status bar (Phase 6a): save/import outcomes land here.
-        session.status.draw(ctx);
+        session.status.draw(ui);
 
         // Left side AccDisp menu + undo section
-        self.sidepanel_left(ctx, frame, session);
+        self.sidepanel_left(ui, session);
 
         // Right Side Portfolio display
-        self.sidepanel_right(ctx, frame);
+        self.sidepanel_right(ui);
 
         // Main AccDisp to show
-        self.disp[self.indx].update(ctx, frame, &mut self.acc, session);
+        self.disp[self.indx].update(ui, &mut self.acc, session);
 
         // For now, we will never leave this screen
         None
@@ -74,15 +72,10 @@ impl AccMgmt {
         }
     }
 
-    fn sidepanel_left(
-        &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
-        session: &mut super::Session,
-    ) {
-        egui::SidePanel::left("sidepanel_left")
+    fn sidepanel_left(&mut self, ui: &mut egui::Ui, session: &mut super::Session) {
+        egui::Panel::left("sidepanel_left")
             .resizable(false)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.heading("💻 Sidebar");
                 });
@@ -166,10 +159,10 @@ impl AccMgmt {
         }
     }
 
-    fn sidepanel_right(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::SidePanel::right("sidepanel_right")
+    fn sidepanel_right(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("sidepanel_right")
             .resizable(false)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.vertical_centered(|head_ui| {
                     head_ui.heading("Account Information");
                 });

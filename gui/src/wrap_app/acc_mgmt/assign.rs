@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use eframe::egui;
-use native_dialog::FileDialog;
+use native_dialog::FileDialogBuilder;
 
 use app::assign::AssignSpec;
 use app::envelope::slugify_name;
@@ -94,10 +94,11 @@ impl Assign {
     /// only when something was actually imported. If the save fails, the
     /// in-memory import is kept and the sidepanel shows "Retry save".
     fn import_csv(&mut self, acc: &mut Box<app::Account>, session: &mut Session) {
-        let paths = match FileDialog::new()
+        let paths = match FileDialogBuilder::default()
             .add_filter("CSV file", &["csv"])
             .add_filter("All files", &["*"])
-            .show_open_multiple_file()
+            .open_multiple_file()
+            .show()
         {
             Ok(paths) if !paths.is_empty() => paths,
             Ok(_) => return, // user cancelled (empty selection)
@@ -171,13 +172,14 @@ impl Assign {
 
     fn update_top_panel(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut Session,
         pending_count: usize,
     ) {
-        egui::TopBottomPanel::top("assign").show(ctx, |ui| {
+        egui::Panel::top("assign")
+            .resizable(true)
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Assign");
                 ui.separator();
@@ -195,14 +197,13 @@ impl Assign {
 
     fn update_center_panel(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut Session,
         tx_on_deck: Option<&(String, String, Money)>,
         parse_errors: &[String],
     ) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let Some((date, desc, amount)) = tx_on_deck else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -332,14 +333,15 @@ impl Assign {
 
     fn update_bottom_panel(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut Session,
         tx_on_deck: Option<&(String, String, Money)>,
         parse_errors: &[String],
     ) {
-        egui::TopBottomPanel::bottom("disp").show(ctx, |ui| {
+        egui::Panel::bottom("disp")
+            .resizable(true)
+            .show(ui, |ui| {
             let Some((_, _, amount)) = tx_on_deck else {
                 ui.label("Nothing to assign.");
                 return;
@@ -481,7 +483,7 @@ impl Assign {
         };
 
         let mut new_idx: Option<usize> = None;
-        let _ = egui::ComboBox::from_id_source("assign_user")
+        let _ = egui::ComboBox::from_id_salt("assign_user")
             .selected_text(selected_text)
             .width(180.0)
             .show_ui(ui, |ui| {
@@ -567,8 +569,7 @@ impl super::AccDisp for Assign {
 
     fn update(
         &mut self,
-        ctx: &egui::Context,
-        frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut Session,
     ) {
@@ -612,9 +613,9 @@ impl super::AccDisp for Assign {
                 )
             });
 
-        self.update_top_panel(ctx, frame, acc, session, pending_count);
-        self.update_center_panel(ctx, frame, acc, session, tx_on_deck.as_ref(), &parse_errors);
-        self.update_bottom_panel(ctx, frame, acc, session, tx_on_deck.as_ref(), &parse_errors);
+        self.update_top_panel(ui, acc, session, pending_count);
+        self.update_center_panel(ui, acc, session, tx_on_deck.as_ref(), &parse_errors);
+        self.update_bottom_panel(ui, acc, session, tx_on_deck.as_ref(), &parse_errors);
     }
 }
 #[cfg(test)]

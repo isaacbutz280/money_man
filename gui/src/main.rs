@@ -10,7 +10,12 @@ fn config() -> eframe::NativeOptions {
                 rust_log += &format!(",{loud_crate}=warn");
             }
         }
-        std::env::set_var("RUST_LOG", rust_log);
+        // SAFETY: single-threaded startup, before any other threads exist;
+        // `set_var` became `unsafe` in the 2024 edition (rustc >= 1.80 era).
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("RUST_LOG", rust_log);
+        }
     }
 
     eframe::NativeOptions {
@@ -18,7 +23,10 @@ fn config() -> eframe::NativeOptions {
         // removed in Phase 1: the `wgpu` feature does not exist in gui's
         // Cargo.toml (it never compiled in, and triggered an unexpected-cfg
         // warning). eframe's default renderer applies.
-        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        // NOTE: eframe 0.38 removed `hardware_acceleration`/`HardwareAcceleration`
+        // from `NativeOptions` (the glow backend's `GlowConfiguration` still has
+        // it, but the default wgpu renderer does not expose it). The old value
+        // was `Preferred`, which was also the default, so nothing to set here.
         ..Default::default()
     }
 }

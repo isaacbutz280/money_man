@@ -1,5 +1,5 @@
 use eframe::egui;
-use native_dialog::FileDialog;
+use native_dialog::FileDialogBuilder;
 use std::path::{Path, PathBuf};
 
 use app;
@@ -38,10 +38,11 @@ fn open_account(path: &Path, session: &mut Session) -> Option<Box<dyn Content>> 
 /// cancelled the file picker; `Err` carries a readable message for the status
 /// bar.
 fn run_migration(session: &mut Session) -> Result<Option<(String, PathBuf)>, String> {
-    let source = match FileDialog::new()
+    let source = match FileDialogBuilder::default()
         .add_filter("Legacy account file", &["json"])
         .add_filter("All files", &["*"])
-        .show_open_single_file()
+        .open_single_file()
+        .show()
     {
         Ok(Some(path)) => path,
         Ok(None) => return Ok(None), // user cancelled
@@ -100,16 +101,15 @@ impl Welcome {
 impl Content for Welcome {
     fn update(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         session: &mut Session,
     ) -> Option<Box<dyn Content>> {
         let mut res: Option<Box<dyn Content>> = None;
 
         // Bottom status bar.
-        session.status.draw(ctx);
+        session.status.draw(ui);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.label("Hello");
 
@@ -133,10 +133,11 @@ impl Content for Welcome {
 
                 // 2) Open an arbitrary account file.
                 if ui.button("Open from…").clicked() {
-                    match FileDialog::new()
+                    match FileDialogBuilder::default()
                         .add_filter("Account file", &["json"])
                         .add_filter("All files", &["*"])
-                        .show_open_single_file()
+                        .open_single_file()
+                        .show()
                     {
                         Ok(Some(path)) => res = open_account(&path, session),
                         Ok(None) => {} // cancelled
@@ -184,7 +185,7 @@ impl Content for Welcome {
                 .open(&mut open)
                 .resizable(true)
                 .default_size([620.0, 440.0])
-                .show(ctx, |ui| {
+                .show(ui.ctx(), |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(360.0)
                         .show(ui, |ui| {

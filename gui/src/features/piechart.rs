@@ -1,11 +1,11 @@
 use eframe::egui::{Response, Ui, Vec2b, Widget};
 use egui_plot;
 
-pub struct PieChart {
-    wedges: Vec<egui_plot::Polygon>,
+pub struct PieChart<'a> {
+    wedges: Vec<egui_plot::Polygon<'a>>,
 }
 
-impl Widget for PieChart {
+impl Widget for PieChart<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let plot = egui_plot::Plot::new("items_demo")
             .legend(egui_plot::Legend::default().position(egui_plot::Corner::LeftTop))
@@ -55,7 +55,7 @@ pub fn wedge_angles(data: &[(&str, f64)]) -> Option<Vec<(f64, f64)>> {
     Some(angles)
 }
 
-impl PieChart {
+impl PieChart<'_> {
     pub fn new(data: &[(&str, f64)]) -> Self {
         let fidelity = 100;
 
@@ -93,9 +93,11 @@ impl PieChart {
                 .map(|pp| egui_plot::PlotPoint::new(round(pp.x, 7), round(pp.y, 7)))
                 .collect();
 
-            wedges.push(
-                egui_plot::Polygon::new(egui_plot::PlotPoints::Owned(pp_vec)).name(d.0.to_string()),
-            );
+            // egui_plot 0.39 reordered `Polygon::new` to `(name, series)`.
+            wedges.push(egui_plot::Polygon::new(
+                d.0.to_string(),
+                egui_plot::PlotPoints::Owned(pp_vec),
+            ));
         }
 
         Self { wedges }

@@ -19,12 +19,11 @@ impl super::AccDisp for Home {
 
     fn update(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         acc: &mut Box<app::Account>,
         session: &mut Session,
     ) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             // Header row: the account rename action lives up here.
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

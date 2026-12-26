@@ -94,8 +94,7 @@ impl Session {
 trait Content {
     fn update(
         &mut self,
-        ctx: &egui::Context,
-        frame: &mut eframe::Frame,
+        ui: &mut egui::Ui,
         session: &mut Session,
     ) -> Option<Box<dyn Content>>;
 }
@@ -113,12 +112,14 @@ pub struct WrapApp {
 
 // The behavior to run every update cycle
 impl eframe::App for WrapApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    // eframe 0.38 replaced `update(&mut self, ctx, frame)` with a `ui` entry
+    // point that receives the root `Ui` every panel is shown inside.
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Show the top menu bar
-        self.menu.update(ctx, frame);
+        self.menu.ui(ui);
 
         // Show content screen
-        if let Some(c) = self.disp.update(ctx, frame, &mut self.session) {
+        if let Some(c) = self.disp.update(ui, &mut self.session) {
             self.disp = c;
         }
     }
